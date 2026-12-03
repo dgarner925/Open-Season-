@@ -37,7 +37,12 @@ import {
   validateWindow,
 } from '../_shared/extraction.ts';
 import { staleProposal } from '../_shared/licence_year.ts';
-import { orderDrawSources, orderGapSources, worstPriorityBySource } from '../_shared/gap_order.ts';
+import {
+  orderDrawSources,
+  orderGapSources,
+  sourcePurposeFor,
+  worstPriorityBySource,
+} from '../_shared/gap_order.ts';
 import { timeForAnother } from '../_shared/time_budget.ts';
 import {
   extractionSchema,
@@ -1148,13 +1153,17 @@ Deno.serve(async (req) => {
     } else {
       // Round-robin: the stalest sources first, so hourly cron cycles through all.
       //
-      // purpose='seasons' matters: `sources` also holds the agencies' leftover
+      // The purpose filter matters: `sources` also holds the agencies' leftover
       // and over-the-counter tag pages, which ingest-leftover-tags owns. Without
-      // this filter the round-robin would hand a licence-sale page to the season
+      // it the round-robin would hand a licence-sale page to the season
       // extractor and it would propose nonsense into review_queue every night.
+      //
+      // Which purpose depends on the pursuit -- see sourcePurposeFor. Hard-coded
+      // as 'seasons' this was the only sweep fishing could have used, and it
+      // excluded every fishing page by construction.
       const { data } = await admin.from('sources').select('*')
         .not('state_id', 'is', null)
-        .eq('purpose', 'seasons')
+        .eq('purpose', sourcePurposeFor(pursuit))
         .order('last_extracted_at', { ascending: true, nullsFirst: true })
         .limit(Math.min(Math.max(max ?? 1, 1), 25));
       sources = data ?? [];

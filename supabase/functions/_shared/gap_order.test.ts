@@ -3,6 +3,7 @@ import {
   orderDrawSources,
   orderGapSources,
   RECENTLY_READ_MS,
+  sourcePurposeFor,
   worstPriorityBySource,
 } from './gap_order';
 
@@ -242,5 +243,32 @@ describe('worstPriorityBySource', () => {
     expect(prio.get('a')).toBe(0);
     // NaN must not poison the max -- a real priority has to win.
     expect(prio.get('b')).toBe(7);
+  });
+});
+
+describe('sourcePurposeFor -- which pages a sweep is allowed to reach', () => {
+  it('reads fishing pages for the fishing pursuit', () => {
+    expect(sourcePurposeFor('fishing')).toBe('fishing_rules');
+  });
+
+  it('reads season pages for hunting, and for anything unrecognised', () => {
+    // The caller passes an unvalidated body field straight through, so the
+    // default has to be the safe pursuit rather than a thrown error that would
+    // take the nightly cron down with it.
+    expect(sourcePurposeFor('hunting')).toBe('seasons');
+    expect(sourcePurposeFor(undefined)).toBe('seasons');
+    expect(sourcePurposeFor(null)).toBe('seasons');
+    expect(sourcePurposeFor('')).toBe('seasons');
+    expect(sourcePurposeFor('Fishing')).toBe('seasons');
+  });
+
+  it('NEVER returns a purpose that belongs to another pipeline', () => {
+    // sources also holds the leftover and over-the-counter tag pages that
+    // ingest-leftover-tags owns. The filter existing at all is what keeps a
+    // licence-sale page out of the extractor; widening it by pursuit must not
+    // widen it to everything.
+    for (const p of ['fishing', 'hunting', 'leftover', 'reference', undefined]) {
+      expect(['fishing_rules', 'seasons']).toContain(sourcePurposeFor(p));
+    }
   });
 });

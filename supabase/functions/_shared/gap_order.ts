@@ -127,3 +127,26 @@ export function worstPriorityBySource(
   }
   return prio;
 }
+
+/**
+ * Which `sources.purpose` the round-robin sweep may read for a pursuit.
+ *
+ * The sweep used to hard-code `'seasons'`, and the reason given was a real one:
+ * `sources` also holds the agencies' leftover and over-the-counter tag pages,
+ * which ingest-leftover-tags owns, and handing a licence-sale page to the
+ * season extractor would propose nonsense into review_queue every night.
+ *
+ * But `'seasons'` is the hunting answer to that question, not the only one, and
+ * writing it as a constant quietly made the sweep hunting-only. Fishing pages
+ * carry `purpose='fishing_rules'`, so no sweep could reach them: not the
+ * round-robin, not draws mode (also `'seasons'`), and not gap mode, which is
+ * driven by `coverage_gaps` -- state x species SEASON rows, which fishing does
+ * not have. On 2026-12-03 twelve freshly registered fishing sources across five
+ * states had no path to extraction at all except one `sourceId` call each.
+ *
+ * This keeps the filter -- a licence-sale page still cannot reach either
+ * extractor -- while letting the pursuit choose which side of the wall it reads.
+ */
+export function sourcePurposeFor(pursuit: string | null | undefined): string {
+  return pursuit === 'fishing' ? 'fishing_rules' : 'seasons';
+}
