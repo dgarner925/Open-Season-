@@ -1022,6 +1022,23 @@ type BlockEntry = {
   set: Set<string>;
   lengths: Set<string>;
   counts: Set<string>;
+  /**
+   * The block ON ITS OWN, without the heading headingFor() prepended.
+   *
+   * headingFor walks back to the nearest block carrying no date, which is
+   * right for hunting -- agency pages name a hunt in a heading and list dated
+   * phases beneath it. On a fishing creel table NO row carries a date, so
+   * "nearest block without a date" is just the row above, and every species
+   * row becomes a heading for the next one.
+   *
+   * The cost is that a name can match from one row while a number is read off
+   * its neighbour. A blind audit on 2026-12-03 found this is not theoretical:
+   * claiming striped bass at 3 a day grounded clean at 0.95, because the row
+   * below it reads "Walleye*** 3". Five of 44 corruptions escaped that way,
+   * and every one was a limit lifted from an adjacent row -- which is exactly
+   * how a reading model misreads a table.
+   */
+  own: { hay: string[]; set: Set<string>; lengths: Set<string>; counts: Set<string> };
 };
 const BLOCK_INDEX = new WeakMap<string[], BlockEntry[]>();
 
@@ -1033,7 +1050,15 @@ export function blockIndex(blocks: string[]): BlockEntry[] {
     const context = `${headingFor(blocks, i)} ${blocks[i]}`;
     const hay = words(context);
     const { lengths, counts } = classifyNumbers(context);
-    built[i] = { context, hay, set: new Set(hay), lengths, counts };
+    const ownHay = words(blocks[i] ?? '');
+    const ownNums = classifyNumbers(blocks[i] ?? '');
+    built[i] = {
+      context, hay, set: new Set(hay), lengths, counts,
+      own: {
+        hay: ownHay, set: new Set(ownHay),
+        lengths: ownNums.lengths, counts: ownNums.counts,
+      },
+    };
   }
   BLOCK_INDEX.set(blocks, built);
   return built;
@@ -1072,6 +1097,19 @@ function claimMet(
  * hoisted out by the caller. Identical arithmetic to nameMatchScore -- that
  * function stays as the single-shot form and the two must not drift.
  */
+/** Name score against the block alone, ignoring the prepended heading. */
+function nameMatchScoreOwn(
+  entry: BlockEntry,
+  main: string[],
+  quals: string[],
+  hasParts: boolean,
+): number {
+  if (!hasParts) return 0;
+  if (quals.some((q) => !entry.own.set.has(q))) return 0;
+  if (main.length === 0) return quals.length > 0 ? 1 : 0;
+  return main.filter((t) => entry.own.hay.some((w) => w.startsWith(t))).length / main.length;
+}
+
 function nameMatchScoreIndexed(
   entry: BlockEntry,
   main: string[],
@@ -1129,15 +1167,63 @@ export function groundFishingRule(
   const main = distinctiveNameTokens(subject);
   const quals = parts.filter((t) => QUALIFIER.test(t));
   const index = blockIndex(blocks);
+
+  // PASS 1 -- rows that name the subject THEMSELVES, judged on their own
+  // numbers. Name and number must come from the same row.
+  //
+  // A creel table's rows are undated, so headingFor hands every row the row
+  // above it as a "heading" (it walks back to the nearest block carrying no
+  // date, which is right for hunting and wrong here). Without this pass, a
+  // limit can be read off the species above or below while the name still
+  // matches. The blind audit found five such escapes at 0.95, every one a
+  // limit lifted from an adjacent row -- see autoapprove_audit.test.ts.
+  let ownNumbered = false;
   for (let i = 0; i < index.length; i++) {
     const entry = index[i];
-    const m = nameMatchScoreIndexed(entry, main, quals, parts.length > 0);
+    const m = nameMatchScoreOwn(entry, main, quals, parts.length > 0);
     if (m < ROW_NAME_THRESHOLD) continue;
-    const found = claims.filter((c) => claimMet(entry, c)).map((c) => c.label);
+    const found = claims.filter((c) => claimMet(entry.own, c)).map((c) => c.label);
     if (m > best || (m === best && found.length > bestFound.length)) {
       best = m;
       bestFound = found;
       bestText = entry.context.trim().slice(0, 300);
+      ownNumbered = entry.own.lengths.size > 0 || entry.own.counts.size > 0;
+    }
+  }
+
+  // PASS 2 -- the genuine heading case.
+  //
+  // Georgia names a water in a heading and puts its limit in the row beneath:
+  //
+  //     Waters Creek                                   <- the name, no numbers
+  //     Size limits: 22 inches for brown and rainbow    <- the numbers
+  //
+  // Pass 1 matches the heading and finds nothing on it, which would reject a
+  // true rule. So fall through -- but ONLY when the matched row carries no
+  // number of its own. That is what separates a heading from a species row: a
+  // heading has nothing to lend, so there is no neighbour's limit to borrow.
+  // "Striped Bass ... 15 inches ** 6" has its own numbers and never gets here.
+  if (bestText === null || !ownNumbered) {
+    let ctxBest = 0;
+    let ctxFound: string[] = [];
+    let ctxText: string | null = null;
+    for (let i = 0; i < index.length; i++) {
+      const entry = index[i];
+      const m = nameMatchScoreIndexed(entry, main, quals, parts.length > 0);
+      if (m < ROW_NAME_THRESHOLD) continue;
+      const found = claims.filter((c) => claimMet(entry, c)).map((c) => c.label);
+      if (m > ctxBest || (m === ctxBest && found.length > ctxFound.length)) {
+        ctxBest = m;
+        ctxFound = found;
+        ctxText = entry.context.trim().slice(0, 300);
+      }
+    }
+    // Keep whichever reading accounts for more of the claim; a tie goes to
+    // pass 2, which is the one that found the row the heading introduces.
+    if (ctxText !== null && (bestText === null || ctxFound.length >= bestFound.length)) {
+      best = ctxBest;
+      bestFound = ctxFound;
+      bestText = ctxText;
     }
   }
 
