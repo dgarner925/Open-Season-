@@ -43,6 +43,7 @@ import {
   sourcePurposeFor,
   worstPriorityBySource,
 } from '../_shared/gap_order.ts';
+import { isOurFailure } from '../_shared/failure_kind.ts';
 import { timeForAnother } from '../_shared/time_budget.ts';
 import {
   extractionSchema,
@@ -1204,6 +1205,8 @@ const keys = (species ?? []).map((s: any) => s.key);
     const results = [];
     let longestMs: number | null = null;
     let stoppedForTime = 0;
+    // Set when the run gave up because the failure was ours, not a page's.
+    let abortedFor: string | null = null;
     for (const source of sources) {
       if (!timeForAnother(Date.now() - startedAt, longestMs)) {
         stoppedForTime = sources.length - results.length;
@@ -1215,8 +1218,25 @@ const keys = (species ?? []).map((s: any) => s.key);
           ? await processFishingSource(source, runId, speciesByKey, catalog, schema, force === true)
           : await processSource(source, runId, speciesByKey, catalog, schema, force === true));
       } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        if (isOurFailure(msg)) {
+          // Not this page's fault, so the stamp written before the read is a
+          // lie -- put back whatever it said when the run started. Then stop:
+          // every remaining source would fail the same way, and marching
+          // through the queue to stamp each one is how a billing outage comes
+          // to look like a completed sweep. See _shared/failure_kind.ts.
+          await admin.from('sources')
+            .update({ last_extracted_at: source.last_extracted_at ?? null })
+            .eq('id', source.id);
+          results.push({
+            source: source.agency_name, url: source.url, error: msg,
+            stamp_restored: true,
+          });
+          abortedFor = msg;
+          break;
+        }
         await admin.from('sources').update({ last_extracted_at: new Date().toISOString() }).eq('id', source.id);
-        results.push({ source: source.agency_name, url: source.url, error: e instanceof Error ? e.message : String(e) });
+        results.push({ source: source.agency_name, url: source.url, error: msg });
       }
       const took = Date.now() - t0;
       longestMs = longestMs === null ? took : Math.max(longestMs, took);
@@ -1229,6 +1249,10 @@ const keys = (species ?? []).map((s: any) => s.key);
       // Never silently: a run that was asked for eight and did two says so.
       asked_for: sources.length,
       unread_out_of_time: stoppedForTime,
+      // A run that stopped because OUR side broke says so here, and reports
+      // the sources it never touched -- none of which are stamped as read.
+      aborted_for: abortedFor,
+      unread_after_abort: abortedFor ? sources.length - results.length : 0,
       // Hoisted out of the per-source tallies: a night that lost proposals has
       // to say so in the first line of the response, not the twelfth.
       proposals_lost: results.reduce((n, r) => n + Number((r as { lost?: number }).lost ?? 0), 0),
