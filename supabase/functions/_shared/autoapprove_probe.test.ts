@@ -37,6 +37,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   groundFishingRule,
+  groundSizeRule,
   scoreFishingRuleConfidence,
   type FishingNumber,
 } from './extraction.ts';
@@ -111,6 +112,8 @@ function gate(row: Record<string, unknown>, subject: string, quote = STRIPER_ROW
   if (g.datesMissing.length > 0) {
     errors.push(`not found on the page: ${g.datesMissing.join(', ')}`);
   }
+  const sizeKind = groundSizeRule(row.size_rule as string | null, g.rowText);
+  if (sizeKind) errors.push(sizeKind);
   const confidence = scoreFishingRuleConfidence(
     { ...row, evidence: { page: null, quote } } as never,
     { ok: errors.length === 0, errors }, g);
@@ -188,6 +191,30 @@ describe('the auto-approve gate, probed with wrong rows', () => {
     // says which field is wrong rather than only which digits.
     expect(r.errors.join(' ')).toContain('15');
     expect(r.errors.join(' ')).toContain('6"');
+  });
+
+  // ===========================================================================
+  // SIZE-RULE KIND. Probed 2026-12-03, before extending fishing past the six
+  // launched states. The hole was real; groundSizeRule closes it.
+  //
+  // Every probe above corrupts a NUMBER, and the gate answers by asking
+  // whether that number appears beside the subject. This one corrupts the
+  // FIELD and leaves the number exactly where the page put it, which is the
+  // shape number-grounding cannot see by construction.
+  // ===========================================================================
+
+  it('CATCHES a minimum length relabelled as a maximum', () => {
+    // The page says "(minimum length limit 15 inches)". Claiming a MAXIMUM of
+    // 15 inverts the rule -- keep fish over fifteen becomes keep fish under
+    // fifteen -- while 15 stays correct, in the right row, beside the right
+    // species. Before groundSizeRule this scored 0.95 with no errors.
+    const flipped = {
+      daily_limit_kind: 'count', daily_limit: 6,
+      size_rule: 'maximum', max_length_inches: 15, confidence: 0.95,
+    };
+    const r = gate(flipped, 'striped bass');
+    expect(r.autoApproved).toBe(false);
+    expect(r.errors.join(' ')).toContain('does not state a maximum length');
   });
 
   it('CATCHES an invented possession limit, which was never grounded at all', () => {

@@ -26,6 +26,7 @@ import {
   scoreConfidence,
   validateSeason,
   groundFishingRule,
+  groundSizeRule,
   groundWindow,
   type FishingNumber,
   ROW_NAME_THRESHOLD,
@@ -623,6 +624,9 @@ async function processFishingSource(
     if (g.datesMissing.length > 0) {
       errors.push(`not found on the page: ${g.datesMissing.join(', ')}`);
     }
+    // The kind of size rule, not just its digits -- see groundSizeRule.
+    const sizeKind = groundSizeRule(r.size_rule, g.rowText);
+    if (sizeKind) errors.push(sizeKind);
 
     const confidence = scoreFishingRuleConfidence(
       { ...r, evidence: { page: r.evidence?.page ?? null, quote: blankToNull(r.evidence?.quote) } },

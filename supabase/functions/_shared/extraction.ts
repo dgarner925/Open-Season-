@@ -806,6 +806,48 @@ export const FISHING_RESTRICTIONS = new Set([
  * that caused it -- into a validation error on the review card, next to the
  * quote it came from.
  */
+/**
+ * Does the page actually state the KIND of size rule being claimed?
+ *
+ * Number grounding asks whether each digit appears beside the subject. It
+ * cannot see a rule whose digits are all correct and whose FIELD is wrong,
+ * and "minimum 15 inches" relabelled "maximum 15 inches" is exactly that:
+ * same row, same number, opposite meaning. One says keep fish over fifteen
+ * inches, the other says keep fish under. Probed 2026-12-03, it scored 0.95
+ * with no errors and auto-approved.
+ *
+ * The size word has to sit NEAR a length. Creel limits borrow the same
+ * vocabulary -- "no more than 6" is a count, not a maximum length -- and
+ * without the proximity test a daily limit's wording would vouch for a
+ * length rule it has nothing to do with.
+ *
+ * Returns an error string, or null when the claim is supported or when there
+ * is no claim to check: none/unknown/see_notes assert no bound at all, and a
+ * row we could not match is already scored weak by the caller.
+ */
+const SIZE_RULE_WORDS: Record<string, RegExp> = {
+  minimum: /\b(?:minimum|min\.?|at least|or longer|longer than|over|exceeding|greater than)\b/i,
+  maximum: /\b(?:maximum|max\.?|less than|under|no longer than|or shorter|shorter than)\b/i,
+  slot: /\b(?:slot|protected|between)\b/i,
+};
+
+export function groundSizeRule(
+  sizeRule: string | null | undefined,
+  rowText: string | null,
+): string | null {
+  if (!sizeRule || !rowText) return null;
+  if (sizeRule === 'none' || sizeRule === 'unknown' || sizeRule === 'see_notes') return null;
+  const kind = sizeRule.startsWith('slot') ? 'slot' : sizeRule;
+  const re = SIZE_RULE_WORDS[kind];
+  if (!re) return null;
+  for (const m of rowText.matchAll(new RegExp(re.source, 'gi'))) {
+    const i = m.index ?? 0;
+    const near = rowText.slice(Math.max(0, i - 40), i + 60);
+    if (/\binch(?:es)?\b|"|\bin\.\b/i.test(near)) return null;
+  }
+  return `the row does not state a ${sizeRule.replace(/_/g, ' ')} length: ${rowText.slice(0, 80)}`;
+}
+
 export function validateFishingRule(row: ExtractedFishingRule): WindowValidation {
   const errors: string[] = [];
   const species = row.species ?? [];

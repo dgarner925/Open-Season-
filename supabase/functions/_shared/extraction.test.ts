@@ -23,6 +23,7 @@ import {
   textBlocks,
   scoreWindowConfidence,
   validateFishingRule,
+  groundSizeRule,
   validateWindow,
   type CurrentSeason,
   type ExtractedSeason,
@@ -890,5 +891,47 @@ describe('grounding a page the size of North Carolina', () => {
     expect(g.nameMatch).toBe(0);
     expect(g.rowText).toBeNull();
     expect(g.numbersMissing).toContain('10');
+  });
+});
+
+
+describe('groundSizeRule -- the kind of size rule, not its digits', () => {
+  // A row where the number is right and the FIELD is wrong grounds perfectly
+  // under number checking, because the digit is there and beside the subject.
+  // These ask the other question.
+  const MIN_ROW = 'Striped Bass and/or Striped Bass Hybrids (minimum length limit 15 inches)** 6';
+  const MAX_ROW = '2 Paddlefish* (must be less than 30 inches)';
+  const SLOT_ROW = 'Largemouth Bass -- protected slot limit between 13 and 16 inches';
+
+  it('accepts a claim the row states', () => {
+    expect(groundSizeRule('minimum', MIN_ROW)).toBeNull();
+    expect(groundSizeRule('maximum', MAX_ROW)).toBeNull();
+    expect(groundSizeRule('slot_release', SLOT_ROW)).toBeNull();
+    expect(groundSizeRule('slot_keep', SLOT_ROW)).toBeNull();
+  });
+
+  it('REJECTS a minimum row claimed as a maximum, and the reverse', () => {
+    expect(groundSizeRule('maximum', MIN_ROW)).toContain('does not state a maximum length');
+    expect(groundSizeRule('minimum', MAX_ROW)).toContain('does not state a minimum length');
+  });
+
+  it('REJECTS a slot claimed where the row states one bound', () => {
+    // The Georgia PFA class: Dodge, Evans and Gillis carry slots, and a slot
+    // flattened to a minimum silently drops the upper bound.
+    expect(groundSizeRule('slot_release', MIN_ROW)).toContain('does not state a slot release length');
+  });
+
+  it('DOES NOT let creel wording vouch for a length rule', () => {
+    // "no more than 6" is a count. Without the proximity test, a daily limit's
+    // vocabulary would stand in for a length the row never states.
+    expect(groundSizeRule('maximum', 'Crappie -- no more than 30 per day')).toContain('does not state');
+  });
+
+  it('has no opinion where the rule asserts no bound', () => {
+    for (const kind of ['none', 'unknown', 'see_notes']) {
+      expect(groundSizeRule(kind, MIN_ROW)).toBeNull();
+    }
+    expect(groundSizeRule('minimum', null)).toBeNull();
+    expect(groundSizeRule(null, MIN_ROW)).toBeNull();
   });
 });
