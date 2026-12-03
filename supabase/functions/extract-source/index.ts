@@ -1005,6 +1005,19 @@ Deno.serve(async (req) => {
     if (accuracy) {
       const code = String(state_code ?? '').trim().toUpperCase();
       if (!code) return json({ error: 'accuracy mode needs state_code' }, 400);
+      // Refuse rather than answer wrongly. Everything below builds the HUNTING
+      // catalog and schema and compares against the `seasons` table, so a
+      // fishing request would hand the model the wrong vocabulary, read the
+      // page against the wrong schema, and then grade the result against rows
+      // that do not exist -- reporting a confident number that measures
+      // nothing. Fishing has its own grader, with a hand-checked gold set.
+      if (pursuit === 'fishing') {
+        return json({
+          error: 'accuracy mode is hunting-only; it compares against `seasons`. '
+            + 'Grade fishing with scripts/grade_fishing.py, which scores recall, '
+            + 'precision and calibration against the hand-checked Georgia rules.',
+        }, 400);
+      }
       const { data: state } = await admin.from('states').select('id,name').eq('code', code).maybeSingle();
       if (!state) return json({ error: `unknown state ${code}` }, 404);
 
