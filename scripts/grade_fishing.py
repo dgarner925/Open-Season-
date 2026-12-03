@@ -36,11 +36,39 @@ PROJECT = "soxglmgbhmpuxhngcsvx"
 
 def query(sql: str) -> list[dict]:
     """Run a read-only query through the Supabase CLI."""
-    out = subprocess.run(
-        ["npx", "supabase", "db", "query", "--remote", "--read-only", sql],
-        capture_output=True, text=True, shell=True,
-    )
+    # SQL goes through a FILE, not the command line. Passing multi-line SQL
+    # with quotes and parentheses as an argv element under shell=True lets the
+    # Windows shell re-split it, and the CLI then sees a fragment and errors --
+    # which the caller used to report as a JSON parse failure, because the
+    # error text is not a result set.
+    import tempfile, os
+    fd, path = tempfile.mkstemp(suffix=".sql", text=True)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(sql)
+        out = subprocess.run(
+            ["npx", "supabase", "db", "query", "--remote", "--read-only", "--file", path],
+            capture_output=True, text=True, shell=True,
+        )
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     blob = out.stdout + out.stderr
+    # The CLI now wraps results in an envelope -- {"boundary":..., "rows":[...],
+    # "warning":...} -- and the old bare-array regex matched from the first '['
+    # anywhere in the blob to the last ']', which with the envelope's prose
+    # warning is not JSON. Parse the object and take .rows; fall back to the
+    # old shape so this keeps working if the CLI changes back.
+    m = re.search(r"\{.*\}", blob, re.S)
+    if m:
+        try:
+            parsed = json.loads(m.group(0))
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, dict) and "rows" in parsed:
+            return parsed["rows"]
     m = re.search(r"\[.*\]", blob, re.S)
     if not m:
         sys.exit(f"could not read a result set from:\n{blob[:1500]}")
