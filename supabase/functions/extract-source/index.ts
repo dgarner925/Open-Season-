@@ -23,7 +23,9 @@ import {
   LOW_CONFIDENCE,
   normalizeExtractedDate,
   normalizeLabel,
-  scoreConfidence,
+  groundSeason,
+  scoreSeasonConfidence,
+  seasonGroundingName,
   validateSeason,
   groundFishingRule,
   groundSizeRule,
@@ -694,6 +696,10 @@ async function processSource(
   source: any,
   runId: string,
   speciesByKey: Record<string, string>,
+  /** key -> display name. Grounding needs the name the AGENCY prints, not our
+   *  key: a row says "Wild Turkey", never "wild_turkey". The values double as
+   *  the vocabulary for the misattribution check. */
+  speciesNameByKey: Record<string, string>,
   catalog: string,
   schema: unknown,
   force = false,
@@ -704,6 +710,12 @@ async function processSource(
   // source gets re-picked forever, stalling the sweep.
   await admin.from('sources').update({ last_extracted_at: new Date().toISOString() }).eq('id', source.id);
   const { doc, hash, blocks } = await fetchDocumentBlock(source.url);
+  // The normalised page the fetch already produced. Null for a PDF, which
+  // reaches the model as base64 and never reaches us as text -- grounding then
+  // falls back to the model's own quote and is scored as the weaker evidence
+  // it is. Costs nothing either way: no extra fetch, no extra model call.
+  const text = doc?.type === 'text' ? (doc.text as string) : null;
+  const speciesVocab = Object.values(speciesNameByKey);
 
   // Do not pay to read a page that has not changed.
   //
@@ -779,7 +791,31 @@ async function processSource(
     // a Date (which would shift a calendar day westward), and a row that fails
     // still reaches the queue — flagged and low-confidence, never published.
     const v = validateSeason(row);
-    const confidence = scoreConfidence(row, v);
+    // Ground the dates against the page before scoring.
+    //
+    // scoreConfidence, which this replaces, asked only what confidence the
+    // model reported, whether validateSeason found a structural fault, and
+    // whether an evidence quote existed at all. None of those asks whether the
+    // page says these dates, and approve_clean_reviews publishes at 0.85. A
+    // blind audit on 2026-12-03 put five invented date sets through it -- a
+    // month early, a month late, both made up, off by one day, another
+    // species' dates -- and all five scored 0.95 and would have published.
+    // 933 seasons went live through the ungrounded gate.
+    //
+    // See _shared/season_gate_audit.test.ts, and scoreSeasonConfidence for
+    // what each tier costs: re-grounding 429 already-published seasons against
+    // their live pages left every one of them publishable.
+    const grounding = groundSeason(
+      blocks,
+      text,
+      blankToNull((row.evidence as { quote?: string } | null)?.quote ?? null),
+      seasonGroundingName(speciesNameByKey[row.species] ?? row.species, row.method),
+      v.dates.open,
+      v.dates.close,
+      speciesVocab,
+      speciesNameByKey[row.species] ?? null,
+    );
+    const confidence = scoreSeasonConfidence(row, v, grounding);
     const open_date = v.dates.open;
     const close_date = v.dates.close;
     const label = row.label ?? null;
@@ -1026,6 +1062,8 @@ Deno.serve(async (req) => {
       const catalog = speciesCatalog((species ?? []) as { key: string; name: string }[]);
       const schema = extractionSchema((species ?? []).map((s: any) => s.key));
       const keyById = Object.fromEntries((species ?? []).map((s: any) => [s.id, s.key]));
+      const nameByKey = Object.fromEntries((species ?? []).map((s: any) => [s.key, s.name]));
+      const accVocab = Object.values(nameByKey) as string[];
 
       const { data: srcs } = await admin.from('sources').select('*')
         .eq('state_id', (state as any).id).limit(Math.min(Math.max(max ?? 3, 1), 10));
@@ -1035,18 +1073,34 @@ Deno.serve(async (req) => {
       const errors: string[] = [];
       for (const source of srcs) {
         try {
-          const { doc } = await fetchDocumentBlock(source.url);
+          const { doc, blocks } = await fetchDocumentBlock(source.url);
+          const accText = doc?.type === 'text' ? (doc.text as string) : null;
           const out = await extract(doc, source.agency_name, catalog, schema);
-          // Same guard as the live path, so a preview grades what would
-          // actually be written rather than the raw read.
+          // Same guards as the live path, so a preview grades what would
+          // actually be written rather than the raw read. That includes the
+          // grounding: scoring this preview with the ungrounded scorer while
+          // the live path grounds would make the accuracy report measure a
+          // pipeline we no longer run -- and accuracy mode is the gate a new
+          // state has to pass, so a number that flatters the old gate is worse
+          // than no number.
           for (const row of dropSummarySpans(out.seasons).kept) {
             const v = validateSeason(row);
+            const g = groundSeason(
+              blocks,
+              accText,
+              blankToNull((row.evidence as { quote?: string } | null)?.quote ?? null),
+              seasonGroundingName(nameByKey[row.species] ?? row.species, row.method),
+              v.dates.open,
+              v.dates.close,
+              accVocab,
+              nameByKey[row.species] ?? null,
+            );
             extracted.push({
               ...row,
               open_date: v.dates.open,
               close_date: v.dates.close,
               zone: row.zone ?? 'Statewide',
-              _confidence: scoreConfidence(row, v),
+              _confidence: scoreSeasonConfidence(row, v, g),
               _errors: v.errors,
             });
           }
@@ -1203,6 +1257,7 @@ Deno.serve(async (req) => {
     const { data: species } = await admin.from('species').select('id, key, name')
         .eq('pursuit', forPursuit).order('sort_order');
     const speciesByKey = Object.fromEntries((species ?? []).map((s: any) => [s.key, s.id]));
+    const speciesNameByKey = Object.fromEntries((species ?? []).map((s: any) => [s.key, s.name]));
 const keys = (species ?? []).map((s: any) => s.key);
     const catalog = forPursuit === 'fishing'
       ? fishingSpeciesCatalog((species ?? []) as { key: string; name: string }[])
@@ -1229,7 +1284,7 @@ const keys = (species ?? []).map((s: any) => s.key);
       try {
         results.push(forPursuit === 'fishing'
           ? await processFishingSource(source, runId, speciesByKey, catalog, schema, force === true)
-          : await processSource(source, runId, speciesByKey, catalog, schema, force === true));
+          : await processSource(source, runId, speciesByKey, speciesNameByKey, catalog, schema, force === true));
       } catch (e) {
         const msg = e instanceof Error ? e.message : String(e);
         if (isOurFailure(msg)) {

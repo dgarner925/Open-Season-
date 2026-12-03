@@ -216,6 +216,20 @@ export const LOW_CONFIDENCE = 0.7;
  * The model's own confidence, lowered by anything we can see is wrong. Rows
  * below LOW_CONFIDENCE are flagged for a closer look in the review queue.
  */
+/**
+ * SUPERSEDED by scoreSeasonConfidence. Do not wire this back into the seasons
+ * gate.
+ *
+ * It asks three questions -- what confidence did the model report, did
+ * validateSeason find a structural fault, is there an evidence quote at all --
+ * and none of them is "does the page say this". A blind audit on 2026-12-03
+ * fed it five invented date sets and all five scored 0.95 with no validation
+ * errors, which at the 0.85 auto-approve threshold means all five published.
+ *
+ * Kept only because scratch-eval/effort_eval.ts measures model effort levels
+ * against it and wants the model's unaided self-report, which is exactly what
+ * this is. That is a legitimate use; scoring a season is not.
+ */
 export function scoreConfidence(row: ExtractedSeason, v: Validation): number {
   let c = typeof row.confidence === 'number' && row.confidence >= 0 && row.confidence <= 1 ? row.confidence : 0.5;
   if (!v.ok) c = Math.min(c, 0.3);
@@ -296,22 +310,55 @@ const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June',
  * Deliberately generous on format and strict on value: "Nov 23" matches, but a
  * different day never does. The point is to fail a date the page does not
  * contain, not to prove the page is well formatted.
+ *
+ * Two forms were missing until 2026-12-03, and both were found the same way --
+ * by re-grounding 429 already-published seasons against their live pages and
+ * reading every date this function called absent. All thirteen were present on
+ * the page. None of the thirteen was a data error; every one was this function
+ * failing to recognise a format:
+ *
+ *   "Sept. 17, 2026"  -- September is the one month agencies abbreviate to
+ *                        FOUR letters, and `full.slice(0, 3)` only ever
+ *                        produced "Sep". Seven of the thirteen, and all seven
+ *                        were September: which is to say this blinded the
+ *                        check across most of the autumn opener season.
+ *
+ *   "Jan 05, 2027"    -- a zero-padded day after a month NAME. The padded day
+ *                        existed only in the numeric forms (01/05/2027), so
+ *                        Missouri's season table, which pads every day, was
+ *                        unreadable. Three of the thirteen.
+ *
+ * This is the failure mode the expandCompressedRanges comment below warns
+ * about, repeated: a verification step that is too strict does not announce
+ * itself. It had been live on the application-window gate for twelve days,
+ * silently capping correct draw deadlines at 0.30, and nothing in the logs
+ * said so -- only a check of the checker against known-good data showed it.
  */
 export function dateRenderings(iso: string): string[] {
   const [y, m, d] = iso.split('-').map((n) => parseInt(n, 10));
   if (!y || !m || !d) return [iso];
   const full = MONTHS[m - 1];
-  const abbr = full.slice(0, 3);
+  // "Sept" as well as "Sep". The other eleven months have a single customary
+  // abbreviation; September has two and agencies use both.
+  const abbrs = m === 9 ? ['Sep', 'Sept'] : [full.slice(0, 3)];
   const mm = String(m).padStart(2, '0');
   const dd = String(d).padStart(2, '0');
   const yy = String(y).slice(2);
-  return [
-    iso,
-    `${full} ${d}, ${y}`, `${full} ${d} ${y}`, `${full} ${d}`,
-    `${abbr} ${d}, ${y}`, `${abbr} ${d} ${y}`, `${abbr} ${d}`, `${abbr}. ${d}`,
+  // Unpadded and padded day, because agencies do both and some do it within
+  // one table ("Oct 09, 2026 - Oct 11, 2026" beside "Dec 5").
+  const days = dd === String(d) ? [String(d)] : [String(d), dd];
+
+  const out: string[] = [iso];
+  for (const month of [full, ...abbrs]) {
+    for (const day of days) {
+      out.push(`${month} ${day}, ${y}`, `${month} ${day} ${y}`, `${month} ${day}`, `${month}. ${day}`);
+    }
+  }
+  out.push(
     `${m}/${d}/${y}`, `${mm}/${dd}/${y}`, `${m}/${d}/${yy}`, `${mm}/${dd}/${yy}`,
     `${m}-${d}-${y}`, `${mm}-${dd}-${y}`, `${m}.${d}.${y}`,
-  ];
+  );
+  return out;
 }
 
 
@@ -331,10 +378,29 @@ export function dateRenderings(iso: string): string[] {
  *
  * Only the same-month form needs this. "Sept. 26-Oct. 16" already states both
  * ends in full, so an ordinary search finds them.
+ *
+ * `&` and `and` join a two-day weekend the same way a dash joins a range:
+ * New Hampshire prints its youth and veteran waterfowl days as "September 26 &
+ * 27, 2026", and the second day appeared nowhere else on the page. Both of
+ * those seasons were scored ungrounded while being read perfectly.
+ *
+ * `&amp;` is listed before `&`, and it is the form that actually occurs. Our
+ * page text is HTML with the tags stripped and the ENTITIES LEFT IN, so both
+ * New Hampshire rows survived the first version of this fix unchanged -- a
+ * lesson in testing a format fix against the real page rather than against the
+ * string a human would have typed. Entities reach the model too (`&nbsp;` turns
+ * up inside extracted evidence quotes); decoding them in fetchDocumentBlock
+ * would be the fuller fix, and would change what every extraction sees, so it
+ * is deliberately not folded in here.
+ *
+ * `&ndash;` and `&mdash;` are in the separator class for the same reason, and
+ * they matter more: an en dash is the commonest way an agency joins a range,
+ * and on any page that emits it as an entity rather than as a character EVERY
+ * compressed range here was unreadable.
  */
 export function expandCompressedRanges(text: string): string {
   const re = new RegExp(
-    MONTH_RE + '\\.?\\s*(\\d{1,2})\\s*[\\u2010-\\u2015\\u2212-]\\s*(\\d{1,2})(?:\\s*,?\\s*(\\d{4}))?',
+    MONTH_RE + '\\.?\\s*(\\d{1,2})\\s*(?:[\\u2010-\\u2015\\u2212-]|&ndash;|&mdash;|&amp;|&|and)\\s*(\\d{1,2})(?:\\s*,?\\s*(\\d{4}))?',
     'gi',
   );
   const extra: string[] = [];
@@ -496,6 +562,27 @@ export type Grounding = {
   rowMatch: number | null;
   /** The row that matched, for a human checking the card. */
   rowText: string | null;
+  /**
+   * A DIFFERENT species that owns every row carrying this date, or null.
+   *
+   * The distinction this encodes: "no row naming our species carries this
+   * date" has two causes that an earlier version scored alike.
+   *
+   *   Vermont's turkey page prints "Spring Season / May 1 - 31, 2026". The
+   *   species is in the page title. No row names it and the read is perfect.
+   *
+   *   A page lists forty species and prints the date on the row for TURKEY,
+   *   and we claim it for deer. No row names deer either -- but a row names
+   *   turkey, and nothing else carries that date.
+   *
+   * The first is absence of evidence; the second is evidence of absence. Only
+   * the second lowers confidence.
+   */
+  conflictSpecies?: string | null;
+  /** How many blocks carried the anchor date at all. Zero means the row check
+   *  could not run -- which is not the same as running and finding nothing,
+   *  and used to be reported identically (rowMatch 0, rowText null). */
+  dateRows?: number;
   /** How many words the proposed name has that say what the hunt IS, markers
    *  like "Phase I" excluded. Fewer than two and a row match means nothing,
    *  because almost any row would match. */
@@ -518,6 +605,31 @@ export type Grounding = {
  * model's own quote, which is weaker (it only catches the model contradicting
  * itself) and is scored as such.
  */
+/**
+ * Where a rendering occurs in the page, or -1 -- and NOT as a bare substring.
+ *
+ * `hay.includes("october 1")` is true of a page that only ever says "October
+ * 17", because the one is a prefix of the other. Every single-digit day
+ * therefore grounded against its own teens and twenties: October 1 passed on
+ * October 10 through 19, January 2 on January 20 through 29. The day-only
+ * renderings ("October 1", with no year) exist precisely because agencies
+ * write ranges that way, so this was not a rare path.
+ *
+ * It was found by the season blind audit: of five deliberately invented date
+ * sets, two cleared the gate at 0.95 -- "both dates invented" (2026-10-01)
+ * and "another species' dates" -- and both did so by matching a longer day on
+ * the page. A check that accepts a date the page does not contain is worse
+ * than no check, because it reports success.
+ *
+ * Requiring a non-digit on each side costs nothing: no rendering legitimately
+ * abuts a digit.
+ */
+function renderingIndex(hay: string, rendering: string): number {
+  const esc = rendering.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const m = new RegExp(`(?<!\d)${esc}(?!\d)`).exec(hay);
+  return m ? m.index : -1;
+}
+
 export function groundDates(
   text: string | null,
   quote: string | null,
@@ -546,10 +658,13 @@ export function groundDates(
   const missing: string[] = [];
   let firstAt = -1;
   for (const iso of wanted) {
-    const hit = dateRenderings(iso).map(norm).find((r) => hay.includes(r));
-    if (hit) {
+    let at = -1;
+    for (const r of dateRenderings(iso).map(norm)) {
+      const i = renderingIndex(hay, r);
+      if (i >= 0) { at = i; break; }
+    }
+    if (at >= 0) {
       found.push(iso);
-      const at = hay.indexOf(hit);
       if (firstAt < 0 || at < firstAt) firstAt = at;
     } else {
       missing.push(iso);
@@ -598,7 +713,7 @@ export function groundWindow(
   for (let i = 0; i < blocks.length; i++) {
     const raw = blocks[i];
     const flat = expandCompressedRanges(raw).toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
-    if (!renderings.some((r) => flat.includes(r))) continue;
+    if (!renderings.some((r) => renderingIndex(flat, r) >= 0)) continue;
     // The row plus the heading it sits under: agency pages name the hunt once
     // and list its phases below, so the row by itself rarely says what it is.
     const context = `${headingFor(blocks, i)} ${raw}`;
@@ -668,6 +783,372 @@ export function scoreWindowConfidence(
   }
 
   if (!v.ok) c = Math.min(c, 0.3);
+  if (!row.evidence?.quote) c = Math.min(c, 0.6);
+
+  return Math.max(0, Math.min(1, Math.round(c * 100) / 100));
+}
+
+/**
+ * Does this block name this SPECIES?
+ *
+ * Separate from nameMatchScore, which windows and fishing rules use, because
+ * our species vocabulary and an agency's differ in one systematic way that
+ * matters only here.
+ *
+ * nameMatchScore counts a token when some word on the page STARTS WITH it.
+ * That direction is right when our name is the shorter one ("turkey" finding
+ * "turkeys") and wrong when it is the longer one. Two of our hunting species
+ * are collectives -- `Ducks` and `Geese` -- while pages write "Duck Season"
+ * and "Canada Goose". "duck" does not start with "ducks", so a correctly read
+ * waterfowl season scored 0.00 and looked like a table misread. Measured over
+ * 429 published seasons, that single direction accounted for 78 of the 156
+ * rows this grounding would have sent to review -- half the review pile, all
+ * of it our own naming.
+ *
+ * So: match a token if either word is a prefix of the other, with the reverse
+ * direction requiring four characters of page word so "elk" is not satisfied
+ * by "el". Plus one irregular plural, because no amount of prefix logic turns
+ * `Geese` into "goose".
+ *
+ * This list stays short on purpose. It holds only what measurement showed, and
+ * it is a translation table between two vocabularies -- not a place to loosen
+ * matching until proposals pass.
+ */
+const SPECIES_ALIASES: Record<string, string[]> = {
+  geese: ['goose'],
+  ducks: ['duck'],
+};
+
+/**
+ * Does this block plausibly concern this species, judged on the HEAD NOUN?
+ *
+ * Deliberately more generous than seasonNameMatch, and used only to decide
+ * whether a row might be OURS -- never to accuse another species of owning it.
+ *
+ * Our species names carry qualifiers the page often drops: we write "Black
+ * bear" where West Virginia writes "Bear", "Wild turkey" where Missouri writes
+ * "Turkey", "Mourning dove" where Alabama writes "Dove". Under a full-name
+ * match those score 0.50 and the row looks like somebody else's -- which is
+ * how a first attempt at misattribution detection came to accuse four correct
+ * reads of belonging to deer, all of them on MULTI-SPECIES rows that named
+ * every animal involved:
+ *
+ *     Mountaineer Heritage Hunt / Deer, Bear, and Turkey: January 8 - 11, 2026
+ *
+ * A bear claim is genuinely on that row. "Deer" merely matched whole, at 1.00,
+ * and outscored it.
+ *
+ * The head noun is the last distinctive word, which in every one of our 51
+ * hunting species is the animal ("bear", "turkey", "dove", "quail", "deer").
+ * Matching on it alone would be too loose to GROUND a row -- it cannot tell
+ * black bear from grizzly -- but it is exactly right for the weaker question
+ * asked here: could this row be about our animal at all?
+ */
+export function seasonHeadMatch(block: string, name: string | null): number {
+  const main = distinctiveNameTokens(name);
+  if (main.length === 0) return 0;
+  const head = main[main.length - 1];
+  const forms = [head, ...(SPECIES_ALIASES[head] ?? [])];
+  const hay = words(block);
+  return forms.some((f) => hay.some((w) => w.startsWith(f) || (w.length >= 4 && f.startsWith(w))))
+    ? 1
+    : 0;
+}
+
+export function seasonNameMatch(block: string, name: string | null): number {
+  const main = distinctiveNameTokens(name);
+  if (main.length === 0) return 0;
+  const hay = words(block);
+  let hit = 0;
+  for (const t of main) {
+    const forms = [t, ...(SPECIES_ALIASES[t] ?? [])];
+    const ok = forms.some((f) =>
+      hay.some((w) => w.startsWith(f) || (w.length >= 4 && f.startsWith(w))));
+    if (ok) hit++;
+  }
+  return hit / main.length;
+}
+
+/**
+ * Ground one hunting SEASON against the rows of its page.
+ *
+ * Seasons are the oldest thing this file extracts and were the last thing to
+ * be checked. Until now `scoreConfidence` asked three questions -- what
+ * confidence did the model report, did validateSeason find a structural fault,
+ * is there an evidence quote at all -- and not one of them asks whether the
+ * page says these dates. A blind audit on 2026-12-03 put five invented date
+ * sets through the gate (a month early, a month late, both dates made up, off
+ * by one day, another species' dates, each with an honest quote that did not
+ * contain them) and all five scored 0.95 with zero validation errors, which
+ * is to say all five would have published. See season_gate_audit.test.ts.
+ *
+ * Fishing rules and draw windows were grounded months ago. The comment above
+ * groundDates has said "this is the check the seasons path never had" the whole
+ * time, which is a thing noticed and then not acted on -- 933 published seasons
+ * went through the ungrounded gate.
+ *
+ * Two questions, as with windows:
+ *   is the date printed on this page at all   -- groundDates
+ *   is it printed on the row for THIS season  -- the part that was missing
+ *
+ * Anchoring on the OPEN date rather than the close: a season row prints both,
+ * but agency pages also print bare closing dates in summary furniture ("all
+ * seasons close January 10") far more often than bare openers.
+ */
+export function groundSeason(
+  blocks: string[] | null,
+  text: string | null,
+  quote: string | null,
+  name: string | null,
+  openDate: string | null,
+  closeDate: string | null,
+  /** Every species name for this pursuit. Without it the misattribution check
+   *  cannot run, and groundSeason reports conflictSpecies null. */
+  vocab: string[] = [],
+  /** The species being claimed, excluded from `vocab` -- otherwise it
+   *  conflicts with itself. */
+  claimedSpecies: string | null = null,
+): Grounding {
+  const g = groundDates(text, quote, [openDate, closeDate]);
+  const anchor = openDate ?? closeDate;
+  if (!blocks || blocks.length === 0 || !anchor) return g;
+
+  const renderings = dateRenderings(anchor).map((r) =>
+    r.toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' '));
+
+  const claimKey = (claimedSpecies ?? '').trim().toLowerCase();
+  const others = vocab.filter((v) => v.trim().toLowerCase() !== claimKey);
+
+  // A season that runs most of the year has generic boundaries. Coyote is open
+  // Jan 1 to Dec 31 in several states, and those two dates appear on every page
+  // that mentions January or December -- the fifth false accusation came from
+  // exactly this, a year-round coyote season colliding with a deer archery row.
+  // There is no row for a season the page states as "year round", so there is
+  // nothing to be misattributed from.
+  const spanDays = openDate && closeDate
+    ? (Date.parse(closeDate) - Date.parse(openDate)) / 86_400_000
+    : 0;
+  const checkConflict = others.length > 0 && spanDays < 300;
+
+  let best = 0;
+  let bestText: string | null = null;
+  let dateRows = 0;
+  let bestOther = 0;
+  let bestOtherName: string | null = null;
+  let couldBeOurs = 0;
+
+  for (let i = 0; i < blocks.length; i++) {
+    const raw = blocks[i];
+    const flat = expandCompressedRanges(raw).toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
+    if (!renderings.some((r) => renderingIndex(flat, r) >= 0)) continue;
+    dateRows++;
+
+    // Row plus the heading above it. headingFor walks back to the nearest
+    // block that is NOT a date row, which on an agency hunting page is often
+    // the species or method heading the dated phases sit under -- the row
+    // alone may read "Nov. 21, 2026-Nov. 27, 2026" and nothing else.
+    //
+    // Often, not always: on a table of date-only cells the walk-back lands on
+    // a zone or bag-limit label instead, and the species is a column header or
+    // the page title. Those rows score zero through no fault of the read,
+    // which is why a zero here does not lower confidence.
+    const context = `${headingFor(blocks, i)} ${raw}`;
+    const m = seasonNameMatch(context, name);
+
+    if (checkConflict) {
+      // Generous about ours: head noun is enough for this row to be a
+      // plausible home for the claim.
+      let rowOther = 0;
+      let rowOtherName: string | null = null;
+      for (const v of others) {
+        const om = seasonNameMatch(context, v);
+        if (om > rowOther) { rowOther = om; rowOtherName = v; }
+      }
+      if (seasonHeadMatch(context, name) >= 1 || rowOther < ROW_NAME_THRESHOLD) {
+        // Either our animal is named here, or nobody's is -- a bare date cell
+        // under a zone or bag-limit label. Both leave the claim standing.
+        couldBeOurs++;
+      } else if (rowOther > bestOther) {
+        bestOther = rowOther;
+        bestOtherName = rowOtherName;
+      }
+    }
+
+    // `>=` on the first candidate, not `>`: with `>` a row scoring exactly 0
+    // never became bestText, so the reviewer saw no row at all in precisely
+    // the case where seeing it matters most. The same `let best = 0` /
+    // `if (m > best)` shape is in groundWindow and has the same effect there.
+    if (bestText === null || m > best) {
+      bestText = context.trim().slice(0, 300);
+      best = Math.max(best, m);
+    }
+
+  }
+
+  // Nothing on the page carries this date -- say so, rather than reporting a
+  // zero that reads like a failed check.
+  if (dateRows === 0) {
+    return { ...g, rowMatch: null, rowText: null, dateRows: 0, conflictSpecies: null,
+      nameTokens: distinctiveNameTokens(name).length };
+  }
+
+  // An accusation only stands when EVERY row carrying this date belongs to a
+  // named other species. One row that could be ours -- our animal named, or no
+  // animal named at all -- withdraws it.
+  //
+  // Maryland is why that matters. The claim was a goose segment, 2026-11-21 to
+  // 11-23. The page prints exactly that range in a bare cell under a "Bag
+  // Limit" heading: unnameable, and the correct row. It also prints "Western
+  // Zone - Regular Duck Season ... Nov. 21-27", a whole match for Ducks. The
+  // date being printed somewhere for another species is not evidence when it is
+  // also printed where nobody is named.
+  const conflict = couldBeOurs === 0 && bestOther >= ROW_NAME_THRESHOLD
+    ? bestOtherName
+    : null;
+
+  return {
+    ...g,
+    rowMatch: best,
+    rowText: bestText,
+    dateRows,
+    conflictSpecies: conflict,
+    nameTokens: distinctiveNameTokens(name).length,
+  };
+}
+
+/**
+ * The identity words a season's own row should carry.
+ *
+ * Two things are deliberately NOT in here, because including them measures our
+ * vocabulary instead of the page's:
+ *
+ * `general` is the method we assign when a page names no method -- 1894 of
+ * 2655 published seasons carry it. No agency writes it. A first run of this
+ * grounding over 429 published seasons sent 249 to review, and the bulk were
+ * rows scoring exactly 0.50: "Raccoon general" against a row reading
+ * "Raccoon  Oct 17 - Mar 15". One of the two words was ours, so half the name
+ * could never match and the row was judged not to be its own row.
+ *
+ * The LABEL is the model's phrasing, not the page's. "Early Deer Gun",
+ * "Split 2", "September Teal Season" are summaries it composed; a page saying
+ * the same thing in different words would score low on a correct read.
+ * Grounding has to ask about text the page is responsible for.
+ */
+const OUR_OWN_METHOD = /^(general|any|all|unspecified)$/i;
+
+export function seasonGroundingName(
+  species: string | null,
+  method: string | null,
+): string {
+  const useMethod = method && !OUR_OWN_METHOD.test(method.trim()) ? method : '';
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const w of `${species ?? ''} ${useMethod}`.split(/\s+/)) {
+    const k = w.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!k || seen.has(k)) continue;
+    seen.add(k);
+    out.push(w);
+  }
+  return out.join(' ');
+}
+
+/**
+ * Confidence for a hunting season, led by grounding rather than self-report.
+ *
+ * Until 2026-12-03 nothing here asked whether the page said these dates:
+ * scoreConfidence took the model's own confidence, lowered it if validation
+ * failed or an evidence quote was missing, and published anything at 0.85.
+ * A blind audit put five invented date sets through it -- a month early, a
+ * month late, both dates made up, off by one day, another species' dates, each
+ * with an honest quote that did not contain them -- and all five scored 0.95
+ * with zero validation errors. See season_gate_audit.test.ts.
+ *
+ * The tiers, and what each was measured to cost over 429 published seasons:
+ *
+ *   a date is NOT on the page   -> capped 0.30, never auto-approves.
+ *                                  46 of 429 (11%) land here. This is the
+ *                                  tier the audit was about.
+ *   the date is on a row that
+ *     names this species        -> up to 0.95. 224 of 429.
+ *   the date is on the page but
+ *     on no row naming this
+ *     species                   -> the model's own confidence stands. 159 of
+ *                                  429. Date-only table cells and
+ *                                  single-species pages, where the species is
+ *                                  a column header or the page title. Capping
+ *                                  these would send a third of correct reads
+ *                                  to review to catch nothing.
+ *   dates only in the model's
+ *     own quote (a PDF source)  -> capped 0.80, under the 0.85 gate: that the
+ *                                  model did not contradict itself is not
+ *                                  evidence it read the page. Thirteen states
+ *                                  publish seasons only as PDFs and nothing
+ *                                  from them auto-approves under this. That is
+ *                                  the honest position -- a base64 PDF never
+ *                                  reaches us as text, so there is nothing
+ *                                  here to check a date against, and lifting
+ *                                  the cap would not add evidence, only hide
+ *                                  its absence.
+ *   validation failed           -> capped 0.30
+ *
+ * Note the asymmetry: grounding RAISES confidence when it corroborates and
+ * caps it when it contradicts, but silence is not treated as contradiction.
+ * That is deliberate, and it is the opposite of how the window scorer reads
+ * silence -- a draw deadline page is always a table of named hunts, so there
+ * silence really does mean the row was not found.
+ *
+ * A FOURTH TIER WAS BUILT AND THROWN AWAY, which is worth recording so it is
+ * not rebuilt. The idea: if no row naming our species carries the date, but a
+ * row naming a DIFFERENT species does, that is misattribution -- the exact
+ * failure the fishing gate had, where a limit was read off the row next door.
+ * It was implemented, given the full 51-name hunting vocabulary, and measured
+ * over the same 429 published seasons. It fired five times and all five were
+ * wrong:
+ *
+ *   four were MULTI-SPECIES rows -- "Mountaineer Heritage Hunt / Deer, Bear,
+ *   and Turkey: January 8 - 11, 2026". A bear claim really is on that row.
+ *   It lost because our name is "Black bear" and the page says "Bear" (0.50,
+ *   under threshold) while "Deer" matches whole (1.00) and took the row.
+ *
+ *   the fifth was a year-round coyote season, Jan 1 to Dec 31. Its boundary
+ *   dates appear on every page that mentions January, so it collided with a
+ *   deer archery row.
+ *
+ * The reason it works for fishing and not here is page shape, not effort:
+ * a creel table is one row per species, so the row IS the attribution, while
+ * a hunting page names a species in a heading and lists dated phases under it,
+ * often several species to a row. Five for five is not a threshold to tune.
+ */
+export function scoreSeasonConfidence(
+  row: ExtractedSeason,
+  v: Validation,
+  g: Grounding,
+): number {
+  let c = typeof row.confidence === 'number' && row.confidence >= 0 && row.confidence <= 1
+    ? row.confidence
+    : 0.5;
+
+  if (g.missing.length > 0) {
+    c = Math.min(c, 0.3);
+  } else if (
+    g.basis === 'document' && g.rowMatch !== null &&
+    g.rowMatch >= ROW_NAME_THRESHOLD && g.nameTokens >= 1
+  ) {
+    c = Math.max(c, 0.9);
+  } else if (g.basis === 'document' && g.conflictSpecies) {
+    c = Math.min(c, 0.4);
+  } else if (g.basis === 'document') {
+    // The date is on the page, but no row that carries it names this species
+    // and no row names another one either. No adjustment: see the tier table
+    // above for why silence is not treated as contradiction here.
+  } else if (g.basis === 'quote') {
+    c = Math.min(c, 0.8);
+  } else {
+    c = Math.min(c, 0.5);
+  }
+
+  if (!v.ok) c = Math.min(c, 0.3);
+  if (!v.dates.open) c = Math.min(c, 0.6);
   if (!row.evidence?.quote) c = Math.min(c, 0.6);
 
   return Math.max(0, Math.min(1, Math.round(c * 100) / 100));
