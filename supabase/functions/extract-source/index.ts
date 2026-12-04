@@ -313,64 +313,165 @@ async function slicePdfPages(
   return await out.save({ updateMetadata: false });
 }
 
+// The PDF path, reached either from a .pdf URL directly or from a page that
+// links to one (see resolvePdfLink). Takes bytes rather than a Response so
+// that both callers share every guard -- the cap, the slice, and the hash --
+// instead of one of them growing a second, subtly different copy.
+async function pdfBlockFromBytes(
+  whole: Uint8Array,
+  pages: string | null,
+  url: string,
+): Promise<{ doc: any; hash: string | null; blocks: string[] | null }> {
+  // Sliced BEFORE the cap is checked, because the slice is what gets sent
+  // and a long booklet whose span fits is a readable source. The cap still
+  // applies to the slice: an image-heavy page is over it on its own, and no
+  // range fixes that (see slicePdfPages).
+  const buf = pages ? await slicePdfPages(whole, pages, url) : whole;
+  if (buf.length > MAX_PDF_BYTES) {
+    throw new Error(
+      `PDF too large to extract in-worker (${(buf.length / 1e6).toFixed(1)} MB` +
+      `${pages ? ` for pages ${pages}` : ''} of ${(whole.length / 1e6).toFixed(1)} MB)` +
+      (pages
+        ? '; the pages themselves are too heavy, so a narrower range will not help -- '
+          + 'look for a per-area PDF instead'
+        : '; set sources.slice_pages to read it in spans, or find a per-area PDF'),
+    );
+  }
+  const b64 = bytesToBase64(buf);
+  // A PDF is hashed over its raw bytes: there is no normalised text to
+  // compare, and a regenerated-but-identical PDF is rare enough not to
+  // chase.
+  //
+  // A SLICE IS HASHED OVER ITS INPUT, NOT ITS OUTPUT, and that distinction
+  // was earned. Hashing the re-emitted slice looks obviously right -- it is
+  // what the model is sent -- but pdf-lib does not re-emit the same pages to
+  // the same bytes twice. With its default metadata stamping the length
+  // itself moved (Knik Arm pages 2-6: 375,222 bytes, then 375,225); with
+  // updateMetadata false the length is stable and the HASH STILL CHANGES on
+  // every call, so some same-width field in the emitter is still varying.
+  // Measured, not assumed: an unsliced source hashes identically across
+  // repeated probes, a sliced one never does.
+  //
+  // A hash that changes when nothing changed is worse than no hash. It
+  // cannot answer the only question it is asked -- "is this document the
+  // same as last night?" -- and it fails in the expensive direction, so
+  // every sliced source would be re-read forever and the skip that
+  // processFishingSource still needs would silently never fire for exactly
+  // the sources that cost the most. Hashing the fetched document plus the
+  // span is deterministic by construction, answers that question correctly,
+  // and still tells two spans of one booklet apart.
+  const hash = pages
+    ? await sha256Hex(`${await sha256Hex(bytesToBase64(whole))}|pages=${pages}`)
+    : await sha256Hex(b64);
+return {
+  doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },
+  hash,
+  blocks: null,
+};
+}
+
+
+// Follow one hop from an HTML page to the PDF it links to.
+//
+// Built for Colorado, where there is no durable PDF URL to store. CPW
+// publishes its brochure through a Widen share page, and the only PDF address
+// that exists is minted fresh in that page's HTML on every load, signed, and
+// expires within a day. Storing one would give a source that works this
+// afternoon and 403s by the weekend -- the failure that looks like the agency
+// took the document down.
+//
+// This is a link, not a lock. The share page is public, server-rendered, and
+// carries the address in its markup; following it is what a reader's browser
+// does. It is NOT a way past a challenge: where a site answers automation with
+// a bot check the answer is still that the state waits for a different public
+// route.
+//
+// Deliberately narrow. One hop, no recursion. The pattern must produce an
+// http(s) URL and the fetch must return something whose first bytes are %PDF,
+// or it throws naming what it got -- because the failure to fear here is a
+// 200-with-an-HTML-error-page, which is exactly how New Mexico's
+// permission-gated download presents itself and which pymupdf will happily
+// open as a 22-page document whose cover reads "Login / Buy License".
+async function resolvePdfLink(
+  pageUrl: string,
+  pattern: string,
+): Promise<string> {
+  const res = await fetch(pageUrl, { headers: BROWSER_HEADERS });
+  if (!res.ok) {
+    throw new Error(`pdf_link_pattern: page ${pageUrl} failed: ${res.status}`);
+  }
+  const html = await res.text();
+  let re: RegExp;
+  try {
+    re = new RegExp(pattern);
+  } catch (e) {
+    throw new Error(`pdf_link_pattern is not a valid regex: ${String(e)}`);
+  }
+  const m = html.match(re);
+  if (!m) {
+    throw new Error(
+      `pdf_link_pattern matched nothing in ${html.length} chars of ${pageUrl}` +
+      ' -- the page has been restructured, so the stored pattern is stale;' +
+      ' do not widen it until you have looked at what the page now serves',
+    );
+  }
+  const found = (m[1] ?? m[0]).replace(/&amp;/g, '&').trim();
+  let resolved: string;
+  try {
+    resolved = new URL(found, pageUrl).toString();
+  } catch {
+    throw new Error(`pdf_link_pattern matched a non-URL: ${found.slice(0, 120)}`);
+  }
+  if (!/^https?:\/\//i.test(resolved)) {
+    throw new Error(`pdf_link_pattern resolved to a non-http URL: ${resolved.slice(0, 120)}`);
+  }
+  // One normalisation, named rather than general, because a Google Drive
+  // share link is never the file. Arkansas publishes its guidebook as
+  //   drive.google.com/file/d/<id>/view?usp=drive_link
+  // which serves an HTML viewer; the bytes live at the download endpoint.
+  // Doing this here rather than storing the download URL directly keeps the
+  // stored pattern pointing at what the agency's page actually links, so when
+  // AGFC posts next season's book under a new id the pattern picks it up
+  // instead of the row quietly serving last year's.
+  const drive = resolved.match(
+    /^https?:\/\/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]+)/,
+  );
+  if (drive) {
+    return `https://drive.usercontent.google.com/download?id=${drive[1]}&export=download`;
+  }
+  return resolved;
+}
+
 async function fetchDocumentBlock(
   url: string,
   slice?: { from?: string | null; to?: string | null; pages?: string | null },
+  pdfLinkPattern?: string | null,
 ): Promise<{ doc: any; hash: string | null; blocks: string[] | null }> {
   // A URL fragment is never sent to a server, so two sources may share a page
   // and differ only by the part of it they read. That is what makes a 106-row
   // table into two sources without inventing a second URL.
-  const res = await fetch(url, { headers: BROWSER_HEADERS });
-  if (!res.ok) throw new Error(`fetch ${url} failed: ${res.status}`);
-  if (url.toLowerCase().endsWith('.pdf') || res.headers.get('content-type')?.includes('pdf')) {
+  const pattern = pdfLinkPattern?.trim() || null;
+  const target = pattern ? await resolvePdfLink(url, pattern) : url;
+  const res = await fetch(target, { headers: BROWSER_HEADERS });
+  if (!res.ok) throw new Error(`fetch ${target} failed: ${res.status}`);
+  if (pattern) {
+    // A resolved link must deliver a PDF. Checked on the bytes, not on the
+    // content-type: Google Drive serves a perfectly good PDF as
+    // application/octet-stream, and a login page is served as text/html with
+    // a 200.
     const whole = new Uint8Array(await res.arrayBuffer());
-    const pages = slice?.pages?.trim() || null;
-    // Sliced BEFORE the cap is checked, because the slice is what gets sent
-    // and a long booklet whose span fits is a readable source. The cap still
-    // applies to the slice: an image-heavy page is over it on its own, and no
-    // range fixes that (see slicePdfPages).
-    const buf = pages ? await slicePdfPages(whole, pages, url) : whole;
-    if (buf.length > MAX_PDF_BYTES) {
+    const magic = new TextDecoder().decode(whole.slice(0, 5));
+    if (magic !== '%PDF-') {
       throw new Error(
-        `PDF too large to extract in-worker (${(buf.length / 1e6).toFixed(1)} MB` +
-        `${pages ? ` for pages ${pages}` : ''} of ${(whole.length / 1e6).toFixed(1)} MB)` +
-        (pages
-          ? '; the pages themselves are too heavy, so a narrower range will not help -- '
-            + 'look for a per-area PDF instead'
-          : '; set sources.slice_pages to read it in spans, or find a per-area PDF'),
+        `pdf_link_pattern resolved to ${target.slice(0, 120)} which is not a PDF` +
+        ` (${whole.length} bytes starting ${JSON.stringify(magic)})`,
       );
     }
-    const b64 = bytesToBase64(buf);
-    // A PDF is hashed over its raw bytes: there is no normalised text to
-    // compare, and a regenerated-but-identical PDF is rare enough not to
-    // chase.
-    //
-    // A SLICE IS HASHED OVER ITS INPUT, NOT ITS OUTPUT, and that distinction
-    // was earned. Hashing the re-emitted slice looks obviously right -- it is
-    // what the model is sent -- but pdf-lib does not re-emit the same pages to
-    // the same bytes twice. With its default metadata stamping the length
-    // itself moved (Knik Arm pages 2-6: 375,222 bytes, then 375,225); with
-    // updateMetadata false the length is stable and the HASH STILL CHANGES on
-    // every call, so some same-width field in the emitter is still varying.
-    // Measured, not assumed: an unsliced source hashes identically across
-    // repeated probes, a sliced one never does.
-    //
-    // A hash that changes when nothing changed is worse than no hash. It
-    // cannot answer the only question it is asked -- "is this document the
-    // same as last night?" -- and it fails in the expensive direction, so
-    // every sliced source would be re-read forever and the skip that
-    // processFishingSource still needs would silently never fire for exactly
-    // the sources that cost the most. Hashing the fetched document plus the
-    // span is deterministic by construction, answers that question correctly,
-    // and still tells two spans of one booklet apart.
-    const hash = pages
-      ? await sha256Hex(`${await sha256Hex(bytesToBase64(whole))}|pages=${pages}`)
-      : await sha256Hex(b64);
-    return {
-      doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },
-      hash,
-      blocks: null,
-    };
+    return await pdfBlockFromBytes(whole, slice?.pages?.trim() || null, target);
+  }
+  if (url.toLowerCase().endsWith('.pdf') || res.headers.get('content-type')?.includes('pdf')) {
+    return await pdfBlockFromBytes(
+      new Uint8Array(await res.arrayBuffer()), slice?.pages?.trim() || null, url);
   }
   const html = sliceHtml(await res.text(), slice, url);
   const text = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')
@@ -723,7 +824,7 @@ async function processFishingSource(
     .eq('id', source.id);
   const { doc, hash, blocks } = await fetchDocumentBlock(source.url, {
     from: source.slice_from, to: source.slice_to, pages: source.slice_pages,
-  });
+  }, (source as any).pdf_link_pattern);
   const text = doc?.type === 'text' ? (doc.text as string) : null;
 
   const out = await extract(doc, source.agency_name, catalog, schema, FISHING_SYSTEM);
@@ -973,7 +1074,7 @@ async function processSource(
   // sliceHtml throws to prevent.
   const { doc, hash, blocks } = await fetchDocumentBlock(source.url, {
     from: source.slice_from, to: source.slice_to, pages: source.slice_pages,
-  });
+  }, (source as any).pdf_link_pattern);
   // The normalised page the fetch already produced. Null for a PDF, which
   // reaches the model as base64 and never reaches us as text -- grounding then
   // falls back to the model's own quote and is scored as the weaker evidence
@@ -1380,7 +1481,7 @@ Deno.serve(async (req) => {
           from: (source as any).slice_from,
           to: (source as any).slice_to,
           pages: tryPages,
-        });
+        }, (source as any).pdf_link_pattern);
         const isDoc = doc?.type === 'document';
         const b64 = isDoc ? String(doc.source.data) : '';
         const text = doc?.type === 'text' ? String(doc.text) : '';
@@ -1393,6 +1494,7 @@ Deno.serve(async (req) => {
           slice_pages_stored: (source as any).slice_pages ?? null,
           slice_from: (source as any).slice_from ?? null,
           slice_to: (source as any).slice_to ?? null,
+          pdf_link_pattern: (source as any).pdf_link_pattern ?? null,
           kind: isDoc ? 'pdf' : 'text',
           // base64 is 4 bytes per 3, so this is what the request will carry.
           bytes_sent: isDoc ? b64.length : text.length,
@@ -1400,8 +1502,11 @@ Deno.serve(async (req) => {
           text_chars: isDoc ? null : text.length,
           blocks: blocks?.length ?? null,
           content_hash: hash,
-          // The first of the text is where a booklet states its edition, and
-          // a stale edition is the other way a PDF source goes quietly wrong.
+          // The first of the text is where an HTML source states its
+          // edition, and a stale edition is the other way a source goes
+          // quietly wrong. NOT available for a PDF: a PDF goes to the model
+          // as a document block, so there is no text here to read and this is
+          // null. Read a PDF's edition by opening the file.
           head: (isDoc ? '' : text).slice(0, 600) || null,
           wall_ms: Date.now() - startedAt,
         });

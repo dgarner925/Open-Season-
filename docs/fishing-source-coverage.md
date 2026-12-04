@@ -1,9 +1,9 @@
 # Fishing sources: where the remaining 24 states are stuck
 
 Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**35 states now have registered fishing sources, 107 sources between them** (6 launched, the rest
+**38 states now have registered fishing sources, 112 sources between them** (6 launched, the rest
 awaiting extraction, which is blocked on an empty Anthropic API account). The
-remaining 15 are not stuck for want of searching — each is blocked by one of
+remaining 12 are not stuck for want of searching — each is blocked by one of
 four specific things.
 
 **The category 2 diagnosis below was wrong, and is corrected in place.** It
@@ -36,7 +36,7 @@ disguise the request. Either these states get a different public route, or they
 wait. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
 mirror is a full edition stale, so it has no usable route at all today.
 
-## Category 2 — PDF-only regulations (13 states; 9 now registered)
+## Category 2 — PDF-only regulations (13 states; 12 now registered)
 
 **AK, AR, CO, ID, IL, MT, NM, OH, PA, UT, WA, WV, WY** publish their rules as a
 PDF booklet behind a navigation page.
@@ -237,22 +237,90 @@ for roughly 40k tokens a night. Pages 107-135 are read despite being *also*
 mostly marine (137 against 355), because 137 is not noise. Where the evidence
 was mixed the span stayed in; it was pruned only where the evidence was
 one-sided. If a Washington freshwater rule ever turns up missing, that span is
-the first place to look. Cost
-work needs the unchanged-page skip that `processFishingSource` does not have
-yet; until then each of these is a full read every night.
+the first place to look.
+
+### Throughput is now the binding constraint, not coverage
+
+112 fishing sources are registered across 38 states. `extract-source` has a
+150-second wall clock and gets through roughly **two sources a night**, so
+reading all of them once is about **fifty-six nights** — and Alaska's 32 are a
+fortnight of that on their own. Registering a source is what makes it
+reachable; it is not what makes it read. The next piece of work on fishing is
+throughput, not more sources: the unchanged-page skip `processFishingSource`
+does not have, and `source_fetch_log.source_id` never being written (0 of 240
+rows), which keys the hunting-side skip on `url` and so breaks it for every
+pair of sources sharing one document — which, after this round, is most of
+them.
+
+A prerequisite for that skip is now in place. `content_hash` for a **sliced**
+PDF used to change on every read, because pdf-lib does not re-emit the same
+pages to the same bytes twice: stamping metadata moved even the output length,
+and with that off the bytes still move. A hash that changes when nothing
+changed fails in the expensive direction — every sliced source re-read
+forever, with nothing to show why. Sliced PDFs are now hashed over the fetched
+document plus the span, deterministic by construction and verified stable
+across repeat probes. Unsliced PDFs were always stable and are untouched.
+
+### Colorado and Arkansas, and the one that is left
+
+Both were filed above as "links rendered client-side". One was; the other was
+not, and neither was blocked by what this survey said.
+
+**Colorado** has no durable PDF address to store. CPW publishes through a
+Widen share page whose only PDF URL is minted fresh in the page's HTML on
+every load, signed, and expiring inside a day. So `extract-source` grew
+`sources.pdf_link_pattern` — a regex applied to the fetched page, whose match
+is followed, once, to the PDF. One hop, no recursion; the resolved URL must be
+http(s) and the response must begin `%PDF-`, because the failure to fear is a
+200 serving an HTML error page. It is a link, not a lock: the share page is
+public and server-rendered, and this is not a route past a bot challenge.
+
+The route that looked easier and was wrong is worth more than the fix.
+eRegulations serves `/colorado/fishing` with exactly the four pages wanted —
+season dates, statewide bag and possession limits, special regulations by
+water, fees — under an index reading *"Last Updated: October 27, 2026"*. **All
+four content pages are dated January 2023.** Nearly four years stale behind a
+date that looks current: the platform-refresh trap this document already
+warned about, now measured on one site in one sitting. The brochure itself is
+current — *"2026 Colorado Fishing Season: March 1, 2026–March 31, 2027"*.
+
+**Arkansas** was in the wrong category twice over. `agfc.com` sits behind a
+Cloudflare JS challenge, which is why a plain fetch of its regulations page
+returned 6,516 characters of navigation and no limits — that makes it a
+**category 1** state, not category 3. And it does not matter, because that
+page carries no rules even in a real browser (2,415 characters, no occurrence
+of "daily limit"). The guidebook holds the rules, AGFC publishes it on Google
+Drive, and Drive serves it to an unauthenticated client. Its page carries five
+Drive links — hunting, waterfowl, fishing, boating, a tax form — so the stored
+pattern is anchored to the fishing label rather than taking the first match.
+
+Arkansas is also the clearest near-miss of the whole exercise. Choosing "the
+pages with limits" by searching for *daily limit* yields 43 pages and **misses
+page 46**, which reads `D A I LY L I M I T S : 3 C AT F I S H | 5 T R O U T |
+2 5 B R E A M` — letter-spaced display type, sitting in the middle of the
+boating-laws section where nobody would look for a creel limit. Dropping it
+would have produced silence indistinguishable from "Arkansas has no such
+rule". The spans therefore cover every page but the cover and one advert, and
+the lesson generalises: **do not choose a slice by grepping a booklet for the
+words you expect its rules to use.**
+
+#### Measure a span with the probe, not locally
+
+Planning a span with pymupdf locally **understates** what the worker emits,
+because pdf-lib does not garbage-collect or recompress the way `garbage=4`
+does. Colorado's pages 2-23 measured 4,007,731 bytes locally and probed at
+5,810,124 — 45% more. Arkansas's two spans were within 2%, so this is not a
+constant to add. A span measured locally at 80% of the cap is not safe; the
+probe is the only figure that counts.
 
 ### Still blocked, and why
 
 | State | Blocker |
 |---|---|
 | NM | Download is permission-gated: the WordPress download manager answers "You don't have permission to download this file" |
-| CO | The brochure path now returns a 463-byte HTML shell; the link is rendered client-side |
-| AR | Guidebooks page is client-side rendered; only oembed links in the HTML |
 
-These are not PDF problems. Two are category 3 (JavaScript navigation) and
-New Mexico is a new category of its own — a download that refuses an
-unauthenticated client. Moving them is a browser-navigation job, not a
-slicing one.
+New Mexico is a category of its own — a download that refuses an
+unauthenticated client. It is the only one of the thirteen left.
 
 ## Category 3 — rules behind JavaScript navigation (4 states)
 
