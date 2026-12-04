@@ -239,27 +239,60 @@ was mixed the span stayed in; it was pruned only where the evidence was
 one-sided. If a Washington freshwater rule ever turns up missing, that span is
 the first place to look.
 
-### Throughput is now the binding constraint, not coverage
+### What it costs to keep 112 sources read
 
-112 fishing sources are registered across 38 states. `extract-source` has a
-150-second wall clock and gets through roughly **two sources a night**, so
-reading all of them once is about **fifty-six nights** — and Alaska's 32 are a
-fortnight of that on their own. Registering a source is what makes it
-reachable; it is not what makes it read. The next piece of work on fishing is
-throughput, not more sources: the unchanged-page skip `processFishingSource`
-does not have, and `source_fetch_log.source_id` never being written (0 of 240
-rows), which keys the hunting-side skip on `url` and so breaks it for every
-pair of sources sharing one document — which, after this round, is most of
-them.
+112 fishing sources are registered across 38 states. Two separate numbers get
+confused here, and an earlier draft of this section confused them:
 
-A prerequisite for that skip is now in place. `content_hash` for a **sliced**
+**The backlog is about a day, not two months.** `refresh-fishing-catchup` runs
+**every 20 minutes**, and each run reads the stalest sources until the
+150-second wall clock is close — roughly two. That is ~144 reads a day, so one
+full pass over 112 sources takes a little over a day once the Anthropic
+account has credit. The "two sources a night" figure is the *nightly* cron's
+rate; quoting it for the whole pipeline understated throughput by a factor of
+about seventy.
+
+**The recurring bill was the real problem, and it is fixed.**
+`processFishingSource` never wrote a `source_fetch_log` row and never checked
+for one, so every fishing source paid a full model call on every visit whether
+or not a character had moved — at ~144 visits a day, forever. It now records
+the hash and skips an identical page without calling the model, the way
+`processSource` has since the leftover-tags work.
+
+Keyed on `(purpose, url)`, which is sound here and worth saying why, because it
+looks like it should not be: `sources.url` is UNIQUE, and the thirteen
+documents that several sources read are told apart by a `#pages-…` fragment
+that is part of the stored string. Measured on the live table: 457 sources, 457
+distinct urls, 23 carrying a fragment. One row per source, no collisions.
+
+**A correction.** An earlier note here and a task filed about it claimed the
+skip was broken for shared documents because `source_fetch_log.source_id` was
+never written. That was wrong — url was already a per-source key. `source_id`
+is now written and backfilled anyway, for attribution and for the index that
+was indexing nothing, but it is deliberately *not* the lookup key: no
+pre-existing row carries one, so keying on it would find nothing and re-read
+every page once for no reason.
+
+Verified against the live log rather than reasoned about: probing four hunting
+sources returns `would_skip: true` for the two whose pages are byte-identical
+to their last read and `false` for the two that have genuinely changed since.
+Probe mode now reports `last_hash`, `last_read_at` and `would_skip`, which runs
+the same lookup the skip runs — the part most likely to be wrong is the query,
+and this exercises it for nothing while the API account is empty.
+
+The backfill also answered a question it raised: 103 of 240 rows linked and 137
+did not. All 101 `seasons` rows linked; all 137 orphans are `leftover_tags`,
+a job that fetches state tag-sale pages which are not `sources` rows at all.
+Expected, not a defect.
+
+A prerequisite for the skip was in place first. `content_hash` for a **sliced**
 PDF used to change on every read, because pdf-lib does not re-emit the same
 pages to the same bytes twice: stamping metadata moved even the output length,
 and with that off the bytes still move. A hash that changes when nothing
-changed fails in the expensive direction — every sliced source re-read
-forever, with nothing to show why. Sliced PDFs are now hashed over the fetched
-document plus the span, deterministic by construction and verified stable
-across repeat probes. Unsliced PDFs were always stable and are untouched.
+changed fails in the expensive direction — every sliced source re-read forever,
+with nothing to show why. Sliced PDFs are now hashed over the fetched document
+plus the span, deterministic by construction and verified stable across repeat
+probes. Unsliced PDFs were always stable and are untouched.
 
 ### Colorado and Arkansas, and the one that is left
 

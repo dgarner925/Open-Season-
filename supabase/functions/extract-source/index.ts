@@ -827,6 +827,61 @@ async function processFishingSource(
   }, (source as any).pdf_link_pattern);
   const text = doc?.type === 'text' ? (doc.text as string) : null;
 
+  // Don't pay to read a page that has not changed.
+  //
+  // processSource has had this since the leftover-tags work; this path never
+  // did, so every fishing source paid a full model call every night whether or
+  // not a single character had moved. With 112 fishing sources registered and
+  // a 150-second wall clock getting through about two a night, that was the
+  // binding constraint on fishing coverage -- not the number of sources.
+  //
+  // Keyed on url, which is a sound key here and worth saying why, because it
+  // looks like it should not be: sources.url is UNIQUE, and the thirteen
+  // documents that several sources read are told apart by a #pages-...
+  // fragment, which is part of the stored string. So one row per source, no
+  // collisions. (source_id is written too, from here on, but it is not the key
+  // -- no existing row has one, and a lookup on it would find nothing and
+  // read every page once more for no reason.)
+  //
+  // Only 'ok' and 'unchanged' rows count as a prior read. A run that errored
+  // proves nothing about whether the page was extracted, and treating it as a
+  // baseline would freeze a half-finished extraction in place for good.
+  //
+  // `force` is the escape hatch for when the prompt, the schema or the
+  // grounding changes and the same bytes really would read differently.
+  if (!force && hash) {
+    const { data: prev, error: prevErr } = await admin
+      .from('source_fetch_log')
+      .select('content_hash')
+      .eq('purpose', 'fishing')
+      .eq('url', source.url)
+      .in('status', ['ok', 'unchanged'])
+      .order('fetched_at', { ascending: false })
+      .limit(1);
+    // A failed lookup is not "the page is new". Say so and read the page: the
+    // wrong way to fail here is to treat a dropped connection as a change and
+    // quietly buy a call, or as no-change and quietly skip a real update.
+    if (prevErr) {
+      console.warn('[extract] fishing: could not read the last hash, reading the page:', prevErr.message);
+    } else if (prev?.[0]?.content_hash === hash) {
+      // Check this write. If the row never lands, tomorrow finds no hash to
+      // compare against and reads the page again -- a saving that silently
+      // never happens, which is how this defect looked from the outside for
+      // the whole life of the fishing path.
+      const { error: logErr } = await admin.from('source_fetch_log').insert({
+        source_id: source.id, state_id: source.state_id, purpose: 'fishing',
+        url: source.url, status: 'unchanged', content_hash: hash,
+      });
+      if (logErr) console.warn('[extract] fishing: could not log the unchanged read:', logErr.message);
+      return {
+        source: source.url,
+        pursuit: 'fishing',
+        unchanged_page: true,
+        note: 'page identical to the last read; no model call',
+      };
+    }
+  }
+
   const out = await extract(doc, source.agency_name, catalog, schema, FISHING_SYSTEM);
   const waters = (out.waters ?? []) as any[];
   const rules = (out.fishing_rules ?? []) as any[];
@@ -1031,8 +1086,15 @@ async function processFishingSource(
     }, errors)) proposedRules++;
   }
 
+  // Record the hash, so tomorrow can skip this page. Replaces a line that
+  // updated sources.notes to the value it already held -- a write that did
+  // nothing, where the write that mattered was missing.
   if (hash) {
-    await admin.from('sources').update({ notes: source.notes ?? null }).eq('id', source.id);
+    const { error: logErr } = await admin.from('source_fetch_log').insert({
+      source_id: source.id, state_id: source.state_id, purpose: 'fishing',
+      url: source.url, status: 'ok', content_hash: hash,
+    });
+    if (logErr) console.warn('[extract] fishing: could not log the read:', logErr.message);
   }
 
   return {
@@ -1115,8 +1177,8 @@ async function processSource(
       // to compare against, reads the page again, and the saving silently
       // never happens -- a bill that looks like a feature working.
       const { error: logErr } = await admin.from('source_fetch_log').insert({
-        state_id: source.state_id, purpose: 'seasons', url: source.url,
-        status: 'unchanged', content_hash: hash,
+        source_id: source.id, state_id: source.state_id, purpose: 'seasons',
+        url: source.url, status: 'unchanged', content_hash: hash,
       });
       if (logErr) console.warn('[extract] could not log the unchanged read:', logErr.message);
       return {
@@ -1408,8 +1470,8 @@ async function processSource(
   if (hash) {
     // Likewise: a dropped hash here means tomorrow pays for this page again.
     const { error: logErr } = await admin.from('source_fetch_log').insert({
-      state_id: source.state_id, purpose: 'seasons', url: source.url,
-      status: 'ok', content_hash: hash,
+      source_id: source.id, state_id: source.state_id, purpose: 'seasons',
+      url: source.url, status: 'ok', content_hash: hash,
     });
     if (logErr) console.warn('[extract] could not log the read:', logErr.message);
   }
@@ -1485,6 +1547,23 @@ Deno.serve(async (req) => {
         const isDoc = doc?.type === 'document';
         const b64 = isDoc ? String(doc.source.data) : '';
         const text = doc?.type === 'text' ? String(doc.text) : '';
+        // Would tonight's run skip this page?
+        //
+        // Runs the SAME lookup the skip runs, so the part most likely to be
+        // wrong -- the purpose, the column, the status filter -- is exercised
+        // for nothing, against the real log. It is not a substitute for seeing
+        // the skip fire; it is how the query gets checked while the API
+        // account is empty and no extraction can happen at all.
+        const logPurpose = (source as any).purpose === 'fishing_rules' ? 'fishing' : 'seasons';
+        const { data: prevLog, error: prevLogErr } = await admin
+          .from('source_fetch_log')
+          .select('content_hash, status, fetched_at')
+          .eq('purpose', logPurpose)
+          .eq('url', (source as any).url)
+          .in('status', ['ok', 'unchanged'])
+          .order('fetched_at', { ascending: false })
+          .limit(1);
+        const lastHash = prevLogErr ? null : (prevLog?.[0]?.content_hash ?? null);
         return json({
           probe: true,
           url: (source as any).url,
@@ -1502,6 +1581,13 @@ Deno.serve(async (req) => {
           text_chars: isDoc ? null : text.length,
           blocks: blocks?.length ?? null,
           content_hash: hash,
+          log_purpose: logPurpose,
+          last_hash: lastHash,
+          last_read_at: prevLogErr ? null : (prevLog?.[0]?.fetched_at ?? null),
+          // null means the lookup itself failed, which is NOT "the page is
+          // new" -- the skip reads the page in that case rather than guess.
+          would_skip: prevLogErr ? null : (lastHash !== null && lastHash === hash),
+          log_lookup_error: prevLogErr ? prevLogErr.message : null,
           // The first of the text is where an HTML source states its
           // edition, and a stale edition is the other way a source goes
           // quietly wrong. NOT available for a PDF: a PDF goes to the model
