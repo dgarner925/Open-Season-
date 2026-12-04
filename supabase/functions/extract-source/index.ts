@@ -126,6 +126,22 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
+// A SHA-256 over raw bytes, with no base64 detour.
+//
+// This exists because the detour cost Washington five sources. Hashing a
+// sliced document went through bytesToBase64(whole), which for the 34.3 MB
+// pamphlet builds a 34.3-million-character binary string and then a
+// 45.7-million-character base64 one -- both UTF-16 in the engine, so about
+// 160 MB of transient string to produce 32 bytes of digest, on top of the
+// 34.3 MB buffer and pdf-lib's parse of the same document. The worker died
+// with WORKER_RESOURCE_LIMIT in under three seconds, and because nothing had
+// ever probed those five rows the migration that registered them looked done.
+// crypto.subtle.digest takes a BufferSource.
+async function sha256Bytes(bytes: Uint8Array): Promise<string> {
+  const buf = await crypto.subtle.digest('SHA-256', bytes);
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
 // Several agency sites block non-browser requests: michigan.gov 403s a bare UA,
 // and Georgia's eRegulations (415) / Kansas's ksoutdoors.gov (403) fingerprint
 // on the full header set. Send a realistic desktop-Chrome navigation. (No
@@ -326,6 +342,9 @@ async function pdfBlockFromBytes(
   // and a long booklet whose span fits is a readable source. The cap still
   // applies to the slice: an image-heavy page is over it on its own, and no
   // range fixes that (see slicePdfPages).
+  // Hashed BEFORE the slice, so the digest and pdf-lib's parse of the same
+  // document are never in flight together.
+  const wholeHash = pages ? await sha256Bytes(whole) : null;
   const buf = pages ? await slicePdfPages(whole, pages, url) : whole;
   if (buf.length > MAX_PDF_BYTES) {
     throw new Error(
@@ -360,8 +379,14 @@ async function pdfBlockFromBytes(
   // the sources that cost the most. Hashing the fetched document plus the
   // span is deterministic by construction, answers that question correctly,
   // and still tells two spans of one booklet apart.
-  const hash = pages
-    ? await sha256Hex(`${await sha256Hex(bytesToBase64(whole))}|pages=${pages}`)
+  //
+  // The inner digest is over the document's BYTES, not over a base64 of them,
+  // which changes the stored hash of all nineteen sliced sources once. That is
+  // one extra read each, and the alternative was Washington staying dead. The
+  // unsliced path still hashes the base64 because that string has to exist
+  // anyway -- it is what the model is sent -- so there is nothing to save.
+  const hash = wholeHash
+    ? await sha256Hex(`${wholeHash}|pages=${pages}`)
     : await sha256Hex(b64);
 return {
   doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },

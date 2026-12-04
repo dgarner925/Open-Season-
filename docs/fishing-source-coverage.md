@@ -1,7 +1,7 @@
 # Fishing sources: where the remaining 24 states are stuck
 
 Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**38 states now have registered fishing sources, 112 sources between them** (6 launched, the rest
+**39 states now have registered fishing sources, 114 sources between them** (6 launched, the rest
 awaiting extraction, which is blocked on an empty Anthropic API account). The
 remaining 12 are not stuck for want of searching — each is blocked by one of
 four specific things.
@@ -167,6 +167,72 @@ ADF&G keeps old files served. In July 2027 all 32 will still fetch, still
 parse, and still be a year stale, with nothing in the response saying so.
 These rows need **re-pointing**, not merely re-probing.
 
+### The other size ceiling, the one nothing had measured
+
+**There are two size limits, and every note in this file had only ever
+discussed one.**
+
+| | value | what it limits |
+|---|---|---|
+| `MAX_PDF_BYTES` | 9,000,000 | what the **output** may weigh — the model's limit |
+| worker memory | not a constant | what the **input** may weigh — pdf-lib's limit |
+
+Slicing lowers the first and does nothing about the second, because the slicer
+has to read the whole document to pick pages out of it. Registering Wisconsin
+is what surfaced this: the trout guide's 15 rule pages come to 640 KB, 7% of
+the cap, and the probe came back `WORKER_RESOURCE_LIMIT` in 4.4 seconds — not
+the 150-second wall clock, and not the cap.
+
+**Then the same probe killed all five Washington spans, which had never been
+probed at all.** The migration that registered them looked done. Five rows
+existed, each with a measured page range and a reason; none of them had ever
+been asked to run. That is the failure mode to watch for in this whole sweep:
+a source row is a claim, and a claim that was never executed looks exactly like
+a claim that works.
+
+The cause was not the documents. It was this, in `pdfBlockFromBytes`:
+
+```ts
+await sha256Hex(bytesToBase64(whole))   // to produce 32 bytes of digest
+```
+
+For Washington's 34.3 MB pamphlet that builds a 34.3-million-character binary
+string and then a 45.7-million-character base64 one — both UTF-16 in the
+engine, so roughly **160 MB of transient string** — on top of the 34.3 MB
+buffer and pdf-lib's own parse of the same document. `crypto.subtle.digest`
+takes a `BufferSource`, so none of that string was ever necessary. With the
+digest taken over the raw bytes, and taken *before* the slice so the two peaks
+never coexist:
+
+| source | whole | before | after |
+|---|---|---|---|
+| WA 3-20 | 34.3 MB | `WORKER_RESOURCE_LIMIT` | 6,735,729 B, 1.2 s |
+| WA 21-77 | 34.3 MB | `WORKER_RESOURCE_LIMIT` | 4,453,611 B, 0.8 s |
+| WA 78-92 | 34.3 MB | `WORKER_RESOURCE_LIMIT` | 6,629,937 B, 1.0 s |
+| WA 93-106 | 34.3 MB | `WORKER_RESOURCE_LIMIT` | 6,669,651 B, 1.7 s |
+| WA 107-135 | 34.3 MB | `WORKER_RESOURCE_LIMIT` | 4,866,846 B, 1.1 s |
+| WI trout 2-10,27-32 | 53.6 MB | `WORKER_RESOURCE_LIMIT` | 630,936 B, 0.6 s |
+
+The base64 was also most of the **time**: Alaska's sliced spans were taking
+9–20 seconds each and now take one or two. At 150 seconds a run that is the
+difference between two sources a night and twenty.
+
+**Two things worth keeping about the failure mode.** It is fast — 2.5 to 3.5
+seconds, before any work — so it does not look like a timeout. And
+`WORKER_RESOURCE_LIMIT` kills the isolate rather than returning an error,
+which means the per-source `try/catch` isolation in `processFishingSource`
+does **not** contain it: one oversized document takes the whole batch down
+with it. There is no ceiling constant to guard against this yet because the
+real one is now above 53.6 MB and unmeasured; the practical defence is the one
+this episode argues for anyway — **probe every sliced source after registering
+it, and do not trust a row that has never run.**
+
+The hash change is over bytes rather than base64, so the stored hash of all
+nineteen sliced sources moves once. That is one extra read each. Both paths
+were then checked for determinism across two reads: stable, while the output
+length still moves (Colorado re-emitted 5,810,124 then 5,810,130 bytes), which
+is exactly what hashing the input instead of the output is for.
+
 ### What a PDF URL does not tell you
 
 An undated agency URL is **not** a currency test, whatever the method section
@@ -271,15 +337,15 @@ was mixed the span stayed in; it was pruned only where the evidence was
 one-sided. If a Washington freshwater rule ever turns up missing, that span is
 the first place to look.
 
-### What it costs to keep 112 sources read
+### What it costs to keep 114 sources read
 
-112 fishing sources are registered across 38 states. Two separate numbers get
+114 fishing sources are registered across 39 states. Two separate numbers get
 confused here, and an earlier draft of this section confused them:
 
 **The backlog is about a day, not two months.** `refresh-fishing-catchup` runs
 **every 20 minutes**, and each run reads the stalest sources until the
 150-second wall clock is close — roughly two. That is ~144 reads a day, so one
-full pass over 112 sources takes a little over a day once the Anthropic
+full pass over 114 sources takes a little over a day once the Anthropic
 account has credit. The "two sources a night" figure is the *nightly* cron's
 rate; quoting it for the whole pipeline understated throughput by a factor of
 about seventy.
@@ -387,12 +453,49 @@ probe is the only figure that counts.
 New Mexico is a category of its own — a download that refuses an
 unauthenticated client. It is the only one of the thirteen left.
 
-## Category 3 — rules behind JavaScript navigation (4 states)
+## Category 3 — rules behind JavaScript navigation (3 states)
 
-**CA, CT, SD, WI** serve a navigation page whose rules sit deeper than a plain
+**CA, CT, SD** serve a navigation page whose rules sit deeper than a plain
 fetch reaches. California is the most tractable: it has per-species pages
 (`/Fishing/Inland/Black-Bass`) that are real URLs but rendered client-side, so
 the fetched HTML carries no limits.
+
+**Wisconsin was in this category and should not have been.** Its rules page
+does render client-side — and it serves **32 Widen document links in plain
+HTML**, because a link is a link and not a widget. That is the Colorado shape,
+and better: each document appears under *two* share ids, one an HTML viewer
+whose PDF address is signed and expires within a day, the other answering
+`Content-Type: application/pdf` directly. The direct id needs no
+`pdf_link_pattern` and cannot expire. **Look for the second id before reaching
+for the resolver.**
+
+Two rows, both probed (migration `20261242000000`):
+
+| document | pages | bytes | read as |
+|---|---|---|---|
+| Hook and Line 2026-27 | 96 | 5,468,319 | whole, 61% of cap |
+| Trout 2026-27 | 36 | 53,648,702 | `slice_pages` `2-10,27-32` → 630,936 B |
+
+The trout guide is 596% of the cap whole, and **99% of that weight is maps**.
+Pages 11-26 are county maps of 1.0–4.6 MB each which state on their face that
+*"Maps cannot be used to determine the exact regulation boundaries"* — not
+rules, by the document's own admission. The 2-10 / 27-32 split is the
+document's own: page 10 ends *"Regulations are continued on page 25"*, and
+printed page 25 is PDF page 27. Third time that question has paid: **ask which
+pages carry rules, not how to fit the document.**
+
+Two traps on that page. The anchor text is **offset from its href** —
+`fishingregselectronic2627` sits beside both "Hook and Line" and "Trout" — so
+reading the labels would have mislabelled both sources; the slugs are the only
+reliable names, and they carry the edition (`2627`, `2526`, `_es`, `_hmw`).
+And the two share ids are **not the same bytes**: the viewer's signed preview
+is a downsampled 2,567,687-byte rendition of the 5,468,317-byte original, and
+a rendition may have no text layer.
+
+`SpearNetElectronic2627` and `SetlineBankPoleElectronic2627` both fit the cap
+easily and are deliberately left out as separate gear fisheries, as are the
+commercial guide, the sturgeon spearing rules, and the Spanish and Hmong
+translations.
 
 Washington's own regulations page is in this category too — the pamphlet link
 is rendered client-side, which is why its 2022-23 edition was easy to find and
