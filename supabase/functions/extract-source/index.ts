@@ -467,6 +467,50 @@ async function resolvePdfLink(
   return resolved;
 }
 
+// Read a document's bytes and refuse a half-delivered one.
+//
+// New Mexico's 2026-27 booklet arrived as 262,214 bytes of a 2,246,376-byte
+// file: HTTP 200, content-type application/pdf, first five bytes "%PDF-",
+// transfer ending mid-metadata. pymupdf opens that and reports ZERO PAGES.
+// It would have been stored with a hash and skipped as unchanged forever.
+//
+// Two checks, because either alone has a hole. content-length catches it when
+// the server declares a size (it did here, and the mismatch is unambiguous);
+// the %%EOF trailer catches it when the server uses chunked encoding and
+// declares nothing. The trailer rule was validated against the 44 PDFs
+// already downloaded for this project before it was written: all 44 carry
+// %%EOF within the last 4 KB, and the only file it rejects is the truncated
+// one. A rule that condemns a document is checked against known-good
+// documents first.
+async function readDocumentBytes(res: Response, target: string): Promise<Uint8Array> {
+  const declared = Number(res.headers.get('content-length') ?? 'x');
+  const whole = new Uint8Array(await res.arrayBuffer());
+  if (Number.isFinite(declared) && declared > 0 && whole.length < declared) {
+    throw new Error(
+      `truncated download of ${target.slice(0, 120)}: got ${whole.length} of ` +
+      `${declared} declared bytes. A short PDF still begins "%PDF-" and still ` +
+      `has a content-type, so this is checked rather than trusted`,
+    );
+  }
+  const magic = new TextDecoder().decode(whole.slice(0, 5));
+  if (magic !== '%PDF-') {
+    throw new Error(
+      `${target.slice(0, 120)} is not a PDF (${whole.length} bytes starting ` +
+      `${JSON.stringify(magic)}) -- a login or error page served as 200 with a ` +
+      `PDF content-type looks exactly like this`,
+    );
+  }
+  const tail = whole.subarray(Math.max(0, whole.length - 4096));
+  if (new TextDecoder('latin1').decode(tail).lastIndexOf('%%EOF') < 0) {
+    throw new Error(
+      `incomplete PDF from ${target.slice(0, 120)}: ${whole.length} bytes with ` +
+      `no %%EOF trailer in the last 4 KB. Sending this would hand the model a ` +
+      `document with no readable pages and log it as a success`,
+    );
+  }
+  return whole;
+}
+
 async function fetchDocumentBlock(
   url: string,
   slice?: { from?: string | null; to?: string | null; pages?: string | null },
@@ -480,23 +524,17 @@ async function fetchDocumentBlock(
   const res = await fetch(target, { headers: BROWSER_HEADERS });
   if (!res.ok) throw new Error(`fetch ${target} failed: ${res.status}`);
   if (pattern) {
-    // A resolved link must deliver a PDF. Checked on the bytes, not on the
-    // content-type: Google Drive serves a perfectly good PDF as
-    // application/octet-stream, and a login page is served as text/html with
-    // a 200.
-    const whole = new Uint8Array(await res.arrayBuffer());
-    const magic = new TextDecoder().decode(whole.slice(0, 5));
-    if (magic !== '%PDF-') {
-      throw new Error(
-        `pdf_link_pattern resolved to ${target.slice(0, 120)} which is not a PDF` +
-        ` (${whole.length} bytes starting ${JSON.stringify(magic)})`,
-      );
-    }
-    return await pdfBlockFromBytes(whole, slice?.pages?.trim() || null, target);
+    // A resolved link must deliver a PDF -- checked on the bytes, not on the
+    // content-type, because Google Drive serves a perfectly good PDF as
+    // application/octet-stream and a login page is served as text/html with a
+    // 200. readDocumentBytes makes that check for both branches now, along
+    // with the two truncation checks.
+    return await pdfBlockFromBytes(
+      await readDocumentBytes(res, target), slice?.pages?.trim() || null, target);
   }
   if (url.toLowerCase().endsWith('.pdf') || res.headers.get('content-type')?.includes('pdf')) {
     return await pdfBlockFromBytes(
-      new Uint8Array(await res.arrayBuffer()), slice?.pages?.trim() || null, url);
+      await readDocumentBytes(res, target), slice?.pages?.trim() || null, url);
   }
   const html = sliceHtml(await res.text(), slice, url);
   const text = html.replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ')

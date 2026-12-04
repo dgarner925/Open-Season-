@@ -1,7 +1,7 @@
 # Fishing sources: where the remaining 24 states are stuck
 
 Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**39 states now have registered fishing sources, 114 sources between them** (6 launched, the rest
+**41 states now have registered fishing sources, 123 sources between them** (6 launched, the rest
 awaiting extraction, which is blocked on an empty Anthropic API account). The
 remaining 12 are not stuck for want of searching — each is blocked by one of
 four specific things.
@@ -68,7 +68,7 @@ refused before it ran. The sweep that produced these results used a plain
 client and did not probe the 403 states at all. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
 mirror is a full edition stale, so it has no usable route at all today.
 
-## Category 2 — PDF-only regulations (13 states; 12 now registered)
+## Category 2 — PDF-only regulations (13 states, all 13 registered)
 
 **AK, AR, CO, ID, IL, MT, NM, OH, PA, UT, WA, WV, WY** publish their rules as a
 PDF booklet behind a navigation page.
@@ -337,15 +337,19 @@ was mixed the span stayed in; it was pruned only where the evidence was
 one-sided. If a Washington freshwater rule ever turns up missing, that span is
 the first place to look.
 
-### What it costs to keep 114 sources read
+### What it costs to keep 123 sources read
 
-114 fishing sources are registered across 39 states. Two separate numbers get
+123 fishing sources are registered across 41 states. (Both figures are a
+query, not a tally. Every earlier count in this file was arithmetic carried
+forward from the previous section and had drifted eight sources low -- the
+kind of number that is easier to add up than to ask for, and wrong either
+way.) Two separate numbers get
 confused here, and an earlier draft of this section confused them:
 
 **The backlog is about a day, not two months.** `refresh-fishing-catchup` runs
 **every 20 minutes**, and each run reads the stalest sources until the
 150-second wall clock is close — roughly two. That is ~144 reads a day, so one
-full pass over 114 sources takes a little over a day once the Anthropic
+full pass over 123 sources takes a little over a day once the Anthropic
 account has credit. The "two sources a night" figure is the *nightly* cron's
 rate; quoting it for the whole pipeline understated throughput by a factor of
 about seventy.
@@ -444,14 +448,74 @@ does. Colorado's pages 2-23 measured 4,007,731 bytes locally and probed at
 constant to add. A span measured locally at 80% of the cap is not safe; the
 probe is the only figure that counts.
 
-### Still blocked, and why
+### New Mexico, which was not blocked at all
 
-| State | Blocker |
+New Mexico was recorded here as a category of its own: *a download that
+refuses an unauthenticated client*. Its WordPress Download Manager answers
+*"You don't have permission to download this file"*, and that was written down
+as a property of the site. **It is a property of one URL form.** The same
+booklet is served two ways:
+
+| form | result |
 |---|---|
-| NM | Download is permission-gated: the WordPress download manager answers "You don't have permission to download this file" |
+| `/download/new-mexico-fishing-rules-and-info/?wpdmdl=54215` | the gated one, used by every in-page link |
+| `/download/2026-2027-new-mexico-fishing-rules-and-info/?ind=54198&filename=…&wpdmdl=54201` | 200, `application/pdf`, to a plain client |
 
-New Mexico is a category of its own — a download that refuses an
-unauthenticated client. It is the only one of the thirteen left.
+The second is in the department's **site-wide navigation**, and it was found on
+a **404 page** — the fishing URL this survey had recorded no longer exists, and
+the menu that 404 page still rendered was the thing carrying the answer. A page
+that 404s still renders the navigation, and the navigation is the part that is
+maintained.
+
+52 pages, 2,246,376 bytes (25% of cap), 114,495 characters, 52 limit phrases,
+read whole (migration `20261243000000`). Cover reads *"2026-2027 … RULES & INFO
+FISHING"* and *"v.08.04.26"*; served filename
+`2026-2027_FISH_RIB_Online_080426.pdf`. **Re-point it in April**: `ind` and
+`wpdmdl` are database row ids, so next season's booklet gets new ones and this
+URL will keep serving 2026-27 until it 404s.
+
+### It arrived truncated, and everything said it was fine
+
+New Mexico's booklet came down twice. The first time:
+
+- HTTP **200**
+- `content-type: application/pdf`
+- first five bytes **`%PDF-`**
+- **262,214** of 2,246,376 bytes, ending mid-metadata with no `%%EOF`
+
+pymupdf opens that file and reports **zero pages**. It passed every check
+`fetchDocumentBlock` made. It would have gone to the model as an empty
+document, been logged `ok`, had its hash stored, and then been **skipped as
+unchanged** for as long as the server kept truncating — the newly added skip
+turning a transient fault into a permanent one. This is the house defect
+exactly: a default that reads as data.
+
+`readDocumentBytes` now makes three checks on every fetched document, in both
+the plain and the `pdf_link_pattern` branch (the plain branch had none at all):
+the body is not shorter than a declared `content-length`; the body begins
+`%PDF-`; and there is a `%%EOF` trailer in the last 4 KB. Two truncation
+checks rather than one, because `content-length` is absent under chunked
+encoding and the trailer is the only signal left.
+
+**The trailer rule was validated against known-good documents before it was
+allowed to condemn anything** — all 44 PDFs downloaded for this project carry
+`%%EOF` within the last 4 KB, and the only file the rule rejects is the
+truncated one.
+
+### All 54 PDF sources, probed at once
+
+Then the whole set was run, because the lesson of the Washington spans is that
+**a source row is a claim, and a claim that was never executed looks exactly
+like one that works**:
+
+**54 of 54 ok. No failures, no empty 200s.** Alaska's 33 included, which also
+means the ADF&G throttling that produced seven empty bodies earlier did not
+fire once the base64 was gone and each read took one second instead of twenty.
+Largest: AK Knik page 1 at 98.5% of cap, WY 88.7%, ID 85.8%. Smallest:
+AK Juneau `2,4` at 0.7%.
+
+This is the first time every PDF-backed source in the project has been shown
+to actually run.
 
 ## Category 3 — rules behind JavaScript navigation (3 states)
 
