@@ -297,7 +297,20 @@ async function slicePdfPages(
   const out = await PDFDocument.create();
   const copied = await out.copyPages(src, unique.map((p) => p - 1));
   for (const page of copied) out.addPage(page);
-  return await out.save();
+  // updateMetadata: false stops pdf-lib stamping CreationDate and ModDate
+  // with the current time, which made even the output LENGTH move between
+  // calls on the same input (Knik Arm pages 2-6: 375,222 bytes, then
+  // 375,225).
+  //
+  // It is not sufficient, and that is the part worth knowing. With it the
+  // length is stable, and the bytes still are not: page 1 of the same file
+  // re-emits at 8,861,589 and 8,861,592 on consecutive calls. Something
+  // else in this emitter varies. So THIS FUNCTION IS NOT A PURE FUNCTION OF
+  // ITS INPUT, and nothing downstream may assume it is -- which is why
+  // fetchDocumentBlock hashes the fetched document and the span rather than
+  // the bytes this returns. Do not "simplify" that back to hashing the
+  // slice; it reads as the obvious choice and it is the broken one.
+  return await out.save({ updateMetadata: false });
 }
 
 async function fetchDocumentBlock(
@@ -330,11 +343,32 @@ async function fetchDocumentBlock(
     const b64 = bytesToBase64(buf);
     // A PDF is hashed over its raw bytes: there is no normalised text to
     // compare, and a regenerated-but-identical PDF is rare enough not to
-    // chase. Hashed over the SLICE, not the whole file, so two sources
-    // reading different spans of one booklet are not mistaken for each other.
+    // chase.
+    //
+    // A SLICE IS HASHED OVER ITS INPUT, NOT ITS OUTPUT, and that distinction
+    // was earned. Hashing the re-emitted slice looks obviously right -- it is
+    // what the model is sent -- but pdf-lib does not re-emit the same pages to
+    // the same bytes twice. With its default metadata stamping the length
+    // itself moved (Knik Arm pages 2-6: 375,222 bytes, then 375,225); with
+    // updateMetadata false the length is stable and the HASH STILL CHANGES on
+    // every call, so some same-width field in the emitter is still varying.
+    // Measured, not assumed: an unsliced source hashes identically across
+    // repeated probes, a sliced one never does.
+    //
+    // A hash that changes when nothing changed is worse than no hash. It
+    // cannot answer the only question it is asked -- "is this document the
+    // same as last night?" -- and it fails in the expensive direction, so
+    // every sliced source would be re-read forever and the skip that
+    // processFishingSource still needs would silently never fire for exactly
+    // the sources that cost the most. Hashing the fetched document plus the
+    // span is deterministic by construction, answers that question correctly,
+    // and still tells two spans of one booklet apart.
+    const hash = pages
+      ? await sha256Hex(`${await sha256Hex(bytesToBase64(whole))}|pages=${pages}`)
+      : await sha256Hex(b64);
     return {
       doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },
-      hash: await sha256Hex(b64),
+      hash,
       blocks: null,
     };
   }

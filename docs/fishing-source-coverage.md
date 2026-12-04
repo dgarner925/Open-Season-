@@ -1,7 +1,7 @@
 # Fishing sources: where the remaining 24 states are stuck
 
 Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**35 states now have registered fishing sources** (6 launched, the rest
+**35 states now have registered fishing sources, 107 sources between them** (6 launched, the rest
 awaiting extraction, which is blocked on an empty Anthropic API account). The
 remaining 15 are not stuck for want of searching — each is blocked by one of
 four specific things.
@@ -94,11 +94,46 @@ at 31.8 MB — a *single page* is over the 9 MB in-worker cap, so no page range
 helps. A page range is for a document that is too **long**, never one that is
 too **heavy**.
 
-ADF&G already publishes the same rules as **per-area PDFs** at 1.3–10.2 MB, and
-those are the sources to register. The first is in:
-`2026sc_sfregs_susitna_river.pdf`, 18 pages, 10.2 MB whole — just over the cap
-— sliced to `2-18` for 7.5 MB, because page 1 is a 2.67 MB drainage map
-carrying no limits at all.
+ADF&G already publishes the same rules as **per-area PDFs**, and those are the
+sources to register. **All 32 are now in** (migrations `20261234000000`,
+`20261237000000`, `20261238000000`), measured and probed against their live
+files.
+
+Two things the measurement overturned, both of which had been written down as
+settled:
+
+**"No slice helps" was wrong for four Southeast areas.** Juneau/Glacier Bay,
+Petersburg/Wrangell, Prince of Wales and Sitka are each over the cap because of
+*one* page, and in every case that page is an area map carrying no rule — 661
+to 1,014 characters of place names. Sitka is the extreme: page 1 is 15.60 MiB
+of a 20.50 MiB file, and the two pages holding the rules come to 1.01 MiB
+together. Asking "can the whole document fit" gave the wrong answer; asking
+"can the pages that carry rules fit" gave the right one.
+
+**Knik Arm is the opposite case, which is why this is a per-file judgement and
+not a rule.** Its page 1 is also a big map — and that map *carries rules*, an
+open season and a closure. So it is read on its own at 98.5% of the cap, with
+pages 2-6 as a second row, rather than dropped.
+
+Deliberately not registered, with the reason each would have been a mistake:
+the `*_complete.pdf` regional books (31–112 MB, unsliceable — one Southeast
+page re-emits at 70.7 MB); cover, back, definitions, licensing and tackle; the
+`*_id` identification plates; shellfish; guiding regulations; the personal-use
+fisheries; and the two documents whose own inclusive-waters line reads *"Salt
+waters of…"*. The near-miss worth recording is `2026sw_sfregs_steelhead.pdf`,
+which reads like a rules page from its filename and is an identification plate
+— its 662 characters are about anal fin rays and tail shape. Four areas whose
+keyword counts leaned marine **are** registered, because North Gulf Coast
+showed what that test is worth: 14 freshwater markers against 32, and it
+regulates fresh water in eleven places, including a freshwater/saltwater
+marker boundary with its own salmon season.
+
+**The maintenance hazard, which is the Ohio trap times thirty-two.** Every one
+of these URLs carries its edition year in the path. That makes them safe
+against silent substitution — and dangerous in the other direction, because
+ADF&G keeps old files served. In July 2027 all 32 will still fetch, still
+parse, and still be a year stale, with nothing in the response saying so.
+These rows need **re-pointing**, not merely re-probing.
 
 ### What a PDF URL does not tell you
 
@@ -169,6 +204,7 @@ are what the request will actually carry:
 | WA | " | `78-92` | 6.63 MB | " |
 | WA | " | `93-106` | 6.67 MB | " |
 | WA | " | `107-135` | 4.87 MB | " |
+| AK | per-area × 32 | 6 sliced | 0.09–8.86 MB | 2026 editions, year in each path |
 
 Montana and Washington are the two that needed the slicing: 15.8 MB and
 34.3 MB whole.
@@ -176,8 +212,15 @@ Its two rows carry a `#pages-...` fragment because `sources.url` is UNIQUE —
 a fragment is never sent to a server, the same device the North Carolina HTML
 halves use.
 
-Two to watch: **WY at 7.98 MB and ID at 7.72 MB are close to the 9 MB cap**, so
-a bigger next edition will need `slice_pages`. And Utah's
+Two to watch: **WY and ID are closer to the cap than those figures suggest**,
+because of a unit error worth stating outright. `MAX_PDF_BYTES` is
+`9_000_000` — nine million bytes, decimal — which is 8.58 MiB, while every
+size in this document and in the migrations was computed in MiB (bytes over
+1,048,576). So WY's "7.98 MB" is 8.37 million bytes, **93% of the cap**, and
+ID's "7.72 MB" is 8.09 million, 90%. Both still fit; neither has the room the
+MiB figures implied, and a bigger next edition will need `slice_pages`.
+Alaska's Knik Arm is where this actually bit: measured at 8.83 MiB it looked
+to have 0.17 MB of headroom, and it is 9.26 million bytes, over the cap. And Utah's
 `fishing_guidebook_2027.pdf` is already published, so the undated URL should
 become the 2027 book on January 1 — worth a probe then.
 
