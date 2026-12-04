@@ -1,14 +1,14 @@
 # Fishing sources: where the remaining 24 states are stuck
 
 Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**34 states now have registered fishing sources** (6 launched, the rest
+**35 states now have registered fishing sources** (6 launched, the rest
 awaiting extraction, which is blocked on an empty Anthropic API account). The
-remaining 16 are not stuck for want of searching — each is blocked by one of
+remaining 15 are not stuck for want of searching — each is blocked by one of
 four specific things.
 
 **The category 2 diagnosis below was wrong, and is corrected in place.** It
 said thirteen PDF-only states were blocked by `extract-source` timing out on
-large PDFs. Measured, most were blocked by having no source row; eight of them
+large PDFs. Measured, most were blocked by having no source row; nine of them
 are registered and probed as of 2026-12-04. The rest of this survey stands.
 
 ## The survey method, and why the obvious test fails
@@ -36,7 +36,7 @@ disguise the request. Either these states get a different public route, or they
 wait. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
 mirror is a full edition stale, so it has no usable route at all today.
 
-## Category 2 — PDF-only regulations (13 states; 8 now registered)
+## Category 2 — PDF-only regulations (13 states; 9 now registered)
 
 **AK, AR, CO, ID, IL, MT, NM, OH, PA, UT, WA, WV, WY** publish their rules as a
 PDF booklet behind a navigation page.
@@ -59,7 +59,7 @@ to 1,568 image tokens a page, which is how a PDF is charged.
 | UT | 72 | 3.8 MB | 152k | fits whole |
 | IL | 80 | 7.0 MB | 202k | fits whole |
 | ID | 80 | 7.7 MB | 173k | fits whole |
-| WA | 140 | 31.7 MB | 409k | **over the API's 100-page limit** |
+| WA | 152 | 34.3 MB | 440k | **over the 100-page limit AND the 9 MB cap** |
 | AK | regional booklets 40–96 pages | 31–112 MB | 95–225k | **use the per-area PDFs** |
 
 Six of the eight measured fit inside every hard limit as they are. They were
@@ -68,9 +68,15 @@ three cases by the URL problem below.
 
 ### What slicing is genuinely for
 
-Washington needs it and nothing else will do: the Messages API accepts at most
-**100 pages** in one request, so no cap rise and no patience reads a 140-page
-pamphlet in one call. Sliced into twenty-page spans it re-emits at 0.8–5.0 MB.
+Washington needs it and nothing else will do, and it is the only one of the
+thirteen that is over **both** hard limits at once: the Messages API accepts at
+most **100 pages** in a request, and 34.3 MB will not survive the in-worker
+base64. No cap rise and no patience reads it in one call. Packed into five
+spans by weight it re-emits at 4.5–6.7 MB each — registered below.
+
+The 140-page, 31.7 MB figure an earlier pass recorded here was the **2022-23**
+edition (publication 02514), which is what was reachable while the current
+pamphlet's link was still hidden behind client-side rendering.
 
 Slicing also pays for itself on the ones that fit. Utah's guidebook is 72 pages
 and ~152k tokens every read, nightly, while its limits live on 18 of them.
@@ -128,9 +134,14 @@ edition was read from the document's own words the second time.
 POST { "probe": true, "sourceId": "...", "pages": "2-18" }
 ```
 
-It fetches, slices, and reports what the model would be sent — bytes, hash, and
-the head of the text where a booklet states its edition — without calling the
-model or writing anything. `pages` is optional and overrides the stored span,
+It fetches, slices, and reports what the model would be sent — bytes and hash
+— without calling the model or writing anything.
+
+**It does not report the edition.** A PDF goes to the model as a document
+block, not as text, so a PDF probe returns `text_chars: null` and no `head`:
+the `head` field only carries text for an HTML source. Every edition in the
+table below was read by opening the downloaded file locally. The probe proves
+the slice fetches, cuts and fits; it cannot prove the booklet is current. `pages` is optional and overrides the stored span,
 so a range can be weighed before it is committed; `""` asks for the whole
 document, which is how you find out whether a slice is needed at all.
 
@@ -153,8 +164,14 @@ are what the request will actually carry:
 | MT | 96 | `4-40` | 7.43 MB | 2026 Fishing Montana |
 | MT | " | `41-83` | 2.84 MB | " |
 | AK | 18 | `2-18` | 7.53 MB | Effective until the 2027 summary is issued |
+| WA | 152 | `3-20` | 6.74 MB | Effective July 1, 2026 – June 30, 2027 |
+| WA | " | `21-77` | 4.45 MB | " |
+| WA | " | `78-92` | 6.63 MB | " |
+| WA | " | `93-106` | 6.67 MB | " |
+| WA | " | `107-135` | 4.87 MB | " |
 
-Montana is the only one of the seven that needed the slicing: 15.8 MB whole.
+Montana and Washington are the two that needed the slicing: 15.8 MB and
+34.3 MB whole.
 Its two rows carry a `#pages-...` fragment because `sources.url` is UNIQUE —
 a fragment is never sent to a server, the same device the North Carolina HTML
 halves use.
@@ -166,7 +183,18 @@ become the 2027 book on January 1 — worth a probe then.
 
 Read whole rather than sliced to the pages that look like limits, even where
 that is cheaper, because a slice that misses a rule produces silence, and
-silence here is indistinguishable from "this state has no such rule". Cost
+silence here is indistinguishable from "this state has no such rule".
+
+**Washington's pages 136-152 are the one deliberate omission, and it is a
+judgement, not a measurement.** On the Water is freshwater; that span counts 29
+freshwater markers against 305 marine — shellfish and seaweed rules, boater
+notices, whale-protection back matter — and `FISHING_SYSTEM` tells the model to
+return empty for a saltwater page, so reading it buys a correct empty answer
+for roughly 40k tokens a night. Pages 107-135 are read despite being *also*
+mostly marine (137 against 355), because 137 is not noise. Where the evidence
+was mixed the span stayed in; it was pruned only where the evidence was
+one-sided. If a Washington freshwater rule ever turns up missing, that span is
+the first place to look. Cost
 work needs the unchanged-page skip that `processFishingSource` does not have
 yet; until then each of these is a full read every night.
 
@@ -176,10 +204,9 @@ yet; until then each of these is a full read every night.
 |---|---|
 | NM | Download is permission-gated: the WordPress download manager answers "You don't have permission to download this file" |
 | CO | The brochure path now returns a 463-byte HTML shell; the link is rendered client-side |
-| WA | Pamphlet link rendered client-side; publication number unknown (02514 is the 2022-23 edition, 140 pages) |
 | AR | Guidebooks page is client-side rendered; only oembed links in the HTML |
 
-These are not PDF problems. Three are category 3 (JavaScript navigation) and
+These are not PDF problems. Two are category 3 (JavaScript navigation) and
 New Mexico is a new category of its own — a download that refuses an
 unauthenticated client. Moving them is a browser-navigation job, not a
 slicing one.
@@ -191,9 +218,14 @@ fetch reaches. California is the most tractable: it has per-species pages
 (`/Fishing/Inland/Black-Bass`) that are real URLs but rendered client-side, so
 the fetched HTML carries no limits.
 
-Washington's own regulations page turned out to be in this category too — the
-pamphlet link is rendered client-side — which is why its current publication
-number is still unknown while its 2022-23 edition was easy to measure.
+Washington's own regulations page is in this category too — the pamphlet link
+is rendered client-side, which is why its 2022-23 edition was easy to find and
+its current one was not. It is **resolved** rather than unblocked: eRegulations
+is WDFW's own publisher and serves the same pamphlet at a plain URL, so the
+JavaScript was routed around rather than driven. Guessing publication numbers
+was the wrong approach and worth recording as such — `/publications/02700/`
+is a real 8-page WDFW PDF, and it is a research paper on 6PPD-Q in fish
+tissue.
 
 ## What is NOT the blocker
 
