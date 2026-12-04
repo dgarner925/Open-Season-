@@ -28,6 +28,7 @@ import { useMemo } from 'react';
 import { fetchHourlyPeriods } from '@/features/weather/useDawnConditions';
 import { almanacFor, conditionsFrom, type GaugeConditions, type OtwAlmanac } from './conditions';
 import { gaugeFor, type Gauge } from './gauges';
+import { percentilesFor, type FlowPercentiles } from './percentiles';
 import { fetchGaugeSeries } from './usgs';
 
 const FIFTEEN_MINUTES = 15 * 60 * 1000;
@@ -41,6 +42,17 @@ const FIFTEEN_MINUTES = 15 * 60 * 1000;
  */
 export function useGaugeConditions(siteNo: string | null | undefined): {
   conditions: GaugeConditions | null;
+  /**
+   * What the record says this gauge normally does on today's date, or null.
+   *
+   * Comes from a bundled table, not the network, so it is correct on the
+   * first frame and with the radio off -- and it is NOT part of
+   * GaugeConditions on purpose. GaugeConditions is what the gauge said in the
+   * last twenty-four hours; this is what it has said for ninety years. Two
+   * different sources of truth, and conflating them in one object is how a
+   * statistic ends up rendered as a reading.
+   */
+  seasonal: FlowPercentiles | null;
   isPending: boolean;
   refetch: () => void;
 } {
@@ -62,7 +74,22 @@ export function useGaugeConditions(siteNo: string | null | undefined): {
     [gauge, query.data],
   );
 
-  return { conditions, isPending: query.isPending && !!gauge, refetch: () => void query.refetch() };
+  // Recomputed per hour rather than per render. The sampled date it resolves
+  // to changes at most once a day, and a new object every render would make
+  // the card's props unstable for no gain.
+  const hourStamp = Math.floor(Date.now() / 3600_000);
+  const seasonal = useMemo(
+    () => percentilesFor(gauge?.siteNo, new Date()),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [gauge?.siteNo, hourStamp],
+  );
+
+  return {
+    conditions,
+    seasonal,
+    isPending: query.isPending && !!gauge,
+    refetch: () => void query.refetch(),
+  };
 }
 
 /**

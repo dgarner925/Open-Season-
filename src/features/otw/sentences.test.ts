@@ -4,9 +4,11 @@ import {
   flowStatus,
   formatCfs,
   otwHeadlineSize,
+  seasonalCaption,
   sentenceText,
   type FlowReading,
 } from './sentences';
+import { bandFor, parseRow, percentilesFromRow, SAMPLE_COUNT } from './percentiles';
 
 const HOOCH = 'The Hooch';
 /** A gauge with a configured threshold, so the verdict branches are reachable. */
@@ -28,7 +30,16 @@ describe('formatCfs', () => {
 
   it('rounds to whole cfs, because a gauge reports more precision than matters', () => {
     expect(formatCfs(649.6)).toBe('650');
-    expect(formatCfs(0.2)).toBe('0');
+    expect(formatCfs(10.4)).toBe('10');
+  });
+
+  it('stops rounding below ten, where rounding destroys the number', () => {
+    // It used to round everything, so a creek running 0.2 cfs read as "0 cfs"
+    // -- a dry bed, which is a different claim about the water. The threshold
+    // is where a whole number stops carrying the magnitude.
+    expect(formatCfs(0.2)).toBe('0.2');
+    expect(formatCfs(1.8)).toBe('1.8');
+    expect(formatCfs(9.6)).toBe('9.6');
   });
 });
 
@@ -182,5 +193,169 @@ describe('otwHeadlineSize', () => {
       expect(size).toBeLessThanOrEqual(last);
       last = size;
     }
+  });
+});
+
+/**
+ * The band sentences: what forty-nine states say instead of "fishable".
+ *
+ * Only Buford Dam Tailwater has a wadeable threshold, so everywhere else the
+ * headline used to report a bare number. These are the sentences that
+ * replaced it, and the first test in this block is the one that matters most:
+ * Georgia's wording did not change.
+ */
+describe('a seasonal band gives a verdict where no threshold exists', () => {
+  const flat = (p25: number, p50: number, p75: number, p95: number | null, years = 71) =>
+    percentilesFromRow(
+      parseRow(
+        `${years}|${Array.from({ length: SAMPLE_COUNT }, () => `${p25},${p50},${p75},${p95 ?? ''}`).join(';')}`,
+      ),
+      new Date(2026, 11, 5),
+    );
+
+  const SEASONAL = flat(625, 948, 1420, 4950)!;
+  const noThreshold = (cfs: number | null): FlowReading => ({ cfs, wadeableMax: null, trend: 'steady' });
+  const band = (cfs: number | null) =>
+    sentenceText(conditionSentence('The Yellowstone', noThreshold(cfs), SEASONAL));
+
+  it('leaves a gauge with a threshold exactly as it was', () => {
+    // THE REGRESSION GUARD. Buford Dam is the one gauge anybody set a number
+    // for, it is the one screen David has looked at, and a seasonal band must
+    // not quietly take over its headline. The threshold is a claim about
+    // WADING; the band is a claim about the river against its own record.
+    // They are not interchangeable and the threshold wins.
+    const withThreshold: FlowReading = { cfs: 650, wadeableMax: 1000, trend: 'steady' };
+    expect(sentenceText(conditionSentence(HOOCH, withThreshold, SEASONAL))).toBe(
+      'The Hooch is fishable.',
+    );
+    expect(flowStatus(withThreshold, SEASONAL)).toBe('Wadeable');
+  });
+
+  it('says low below the quarter', () => {
+    expect(band(400)).toBe('The Yellowstone is running low for the date.');
+  });
+
+  it('says about normal through the middle half', () => {
+    expect(band(948)).toBe('The Yellowstone is about normal for the date.');
+    expect(band(1420)).toBe('The Yellowstone is about normal for the date.');
+  });
+
+  it('says high above the three-quarter mark', () => {
+    expect(band(2000)).toBe('The Yellowstone is running high for the date.');
+  });
+
+  it('says well above normal past the ninety-fifth', () => {
+    expect(band(8000)).toBe('The Yellowstone is well above normal for the date.');
+  });
+
+  it('never says fishable, because a band is not a claim about wading', () => {
+    for (const cfs of [100, 700, 948, 2000, 8000, 90000]) {
+      expect(band(cfs)).not.toContain('fishable');
+      expect(band(cfs)).not.toContain('blown out');
+      expect(band(cfs)).not.toContain('wadeable');
+    }
+  });
+
+  it('counts as a verdict, so the screen treats it as one', () => {
+    expect(conditionSentence('The Yellowstone', noThreshold(400), SEASONAL).hasVerdict).toBe(true);
+  });
+
+  it('falls back to the bare flow when there is no record', () => {
+    // What every gauge outside Georgia said before this existed, and still
+    // the right answer for the 30-odd gauges USGS publishes no statistics
+    // for. Nothing degrades to a guess.
+    expect(sentenceText(conditionSentence('The Yellowstone', noThreshold(2410), null))).toBe(
+      'The Yellowstone is running 2,410 cfs.',
+    );
+    expect(flowStatus(noThreshold(2410), null)).toBeNull();
+  });
+
+  it('still refuses to speak when the gauge said nothing', () => {
+    expect(band(null)).toBe('No reading from The Yellowstone.');
+    expect(flowStatus(noThreshold(null), SEASONAL)).toBeNull();
+  });
+
+  it('refuses a record too thin to mean anything, headline and pill together', () => {
+    const thin = flat(625, 948, 1420, 4950, 4);
+    expect(thin).toBeNull();
+    expect(sentenceText(conditionSentence('The Yellowstone', noThreshold(400), thin))).toBe(
+      'The Yellowstone is running 400 cfs.',
+    );
+    expect(flowStatus(noThreshold(400), thin)).toBeNull();
+  });
+
+  it('keeps the pill in step with the headline on every band', () => {
+    // One function decides the band, so these cannot drift -- but the pill
+    // and the headline are read together, and a card saying "High" under a
+    // headline saying normal is the kind of thing nobody reports and
+    // everybody notices.
+    const pairs: [number, string, string][] = [
+      [400, 'running low', 'Low'],
+      [948, 'about normal', 'Normal'],
+      [2000, 'running high', 'High'],
+      [8000, 'well above normal', 'Very high'],
+    ];
+    for (const [cfs, phrase, pill] of pairs) {
+      expect(band(cfs)).toContain(phrase);
+      expect(flowStatus(noThreshold(cfs), SEASONAL)).toBe(pill);
+      expect(bandFor(cfs, SEASONAL)).not.toBeNull();
+    }
+  });
+
+  it('still says high, not nothing, on a gauge with no 95th percentile', () => {
+    // 51 gauges have under twenty years of record, so USGS publishes no p95
+    // for them and the top band is simply "above p75". The wording does not
+    // change and does not hedge: the claim needs only p75 to be true.
+    const three = flat(120, 240, 495, null, 18)!;
+    const say = (cfs: number) =>
+      sentenceText(conditionSentence('The Yellowstone', noThreshold(cfs), three));
+    expect(say(100)).toBe('The Yellowstone is running low for the date.');
+    expect(say(240)).toBe('The Yellowstone is about normal for the date.');
+    expect(say(50000)).toBe('The Yellowstone is running high for the date.');
+    expect(flowStatus(noThreshold(50000), three)).toBe('High');
+    expect(say(50000)).not.toContain('well above');
+  });
+
+  it('fits the hero at its smallest size, for the longest name in the catalogue', () => {
+    // "The South Fork Cumberland" is the longest water name generated, and
+    // "well above normal" is the longest band. If this pair fits, all of them
+    // do -- and it is why the tail reads "for the date" rather than "for
+    // early December", which pushed it over.
+    const worst = sentenceText(
+      conditionSentence('The South Fork Cumberland', noThreshold(8000), SEASONAL),
+    );
+    expect(worst.length).toBeLessThanOrEqual(64);
+    expect(otwHeadlineSize(worst)).toBeGreaterThanOrEqual(26);
+  });
+});
+
+describe('seasonalCaption', () => {
+  const p = percentilesFromRow(
+    parseRow(`71|${Array.from({ length: SAMPLE_COUNT }, () => '625,948,1420,4950').join(';')}`),
+    new Date(2026, 11, 5),
+  );
+
+  it('prints the figure the verdict was measured against, and the record behind it', () => {
+    expect(seasonalCaption(p)).toBe('early December median 948 cfs · 71 yr');
+  });
+
+  it('groups thousands', () => {
+    const big = percentilesFromRow(
+      parseRow(`80|${Array.from({ length: SAMPLE_COUNT }, () => '9000,12400,20400,36900').join(';')}`),
+      new Date(2026, 11, 5),
+    );
+    expect(seasonalCaption(big)).toBe('early December median 12,400 cfs · 80 yr');
+  });
+
+  it('keeps a small creek\'s median off the floor', () => {
+    const creek = percentilesFromRow(
+      parseRow(`30|${Array.from({ length: SAMPLE_COUNT }, () => '0.4,1.8,4.2,19').join(';')}`),
+      new Date(2026, 11, 5),
+    );
+    expect(seasonalCaption(creek)).toBe('early December median 1.8 cfs · 30 yr');
+  });
+
+  it('says nothing without a record', () => {
+    expect(seasonalCaption(null)).toBeNull();
   });
 });

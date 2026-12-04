@@ -21,7 +21,16 @@
  *    flow against a number someone configured for that gauge. It is not a
  *    claim that the water is safe, and nothing here should ever be phrased
  *    as one. The thresholds are editorial, the river is not.
+ *
+ * 3. A BAND IS A PUBLISHED FACT, NOT A FEELING. "Running low for the date"
+ *    means below the 25th percentile of every daily mean USGS has recorded
+ *    on that date at that gauge. See percentiles.ts for why that replaced an
+ *    earlier draft that compared today's flow to the median as a ratio: the
+ *    ratio's four cut-points would have been exactly the kind of invented
+ *    threshold rule 2 exists to keep out.
  */
+import { bandFor, type FlowBand, type FlowPercentiles } from './percentiles';
+
 
 /** Which way the flow has moved over the last few hours. */
 export type Trend = 'rising' | 'falling' | 'steady' | null;
@@ -73,9 +82,34 @@ function usableThreshold(max: number | null): number | null {
 
 /** 650 -> "650", 1250 -> "1,250". Deterministic, no locale lookup. */
 export function formatCfs(cfs: number): string {
-  const n = Math.round(cfs);
+  // Rounded, except below ten where rounding destroys the number: a creek
+  // with a median of 1.8 cfs must not read as "2".
+  const n = Math.abs(cfs) >= 10 ? Math.round(cfs) : cfs;
   return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
 }
+
+/**
+ * The accent word for each band, and the pill.
+ *
+ * Deliberately NOT "fishable". That word is a claim about wading and belongs
+ * only to a gauge whose threshold somebody set; see gauges.ts. These say
+ * where the river sits against its own record, which is a different and
+ * checkable thing.
+ */
+const BAND_PHRASE: Record<FlowBand, string> = {
+  low: 'running low',
+  normal: 'about normal',
+  high: 'running high',
+  'very-high': 'well above normal',
+};
+
+const BAND_PILL: Record<FlowBand | 'none', string | null> = {
+  low: 'Low',
+  normal: 'Normal',
+  high: 'High',
+  'very-high': 'Very high',
+  none: null,
+};
 
 /**
  * The headline.
@@ -84,7 +118,11 @@ export function formatCfs(cfs: number): string {
  * sentence does not add one, because "The Smith Creek is fishable" is not
  * something anybody says.
  */
-export function conditionSentence(waterName: string, reading: FlowReading): ConditionSentence {
+export function conditionSentence(
+  waterName: string,
+  reading: FlowReading,
+  seasonal: FlowPercentiles | null = null,
+): ConditionSentence {
   const name = (waterName ?? '').trim() || 'This water';
   const cfs = usableFlow(reading.cfs);
   const max = usableThreshold(reading.wadeableMax);
@@ -94,32 +132,53 @@ export function conditionSentence(waterName: string, reading: FlowReading): Cond
     return { lead: '', emphasis: 'No reading', tail: ` from ${name}.`, hasVerdict: false };
   }
 
-  // 2. A number, but nothing to judge it against. Report the fact; a flow
-  //    with no threshold cannot be called fishable or blown out.
+  // 2. No wadeable threshold -- which is every gauge but Buford Dam -- but
+  //    the record knows what this river normally does on this date. Not
+  //    "fishable": that is a claim about wading and this is not. What it can
+  //    say is whether the river is where it usually is, which is the question
+  //    somebody who does not already know the river is actually asking.
+  //
+  //    "for the date" rather than "for early December" because the longest
+  //    water name in the catalogue plus the longest band would otherwise push
+  //    the headline past the hero at its smallest size. The exact date and
+  //    the figure are on the card, under the pill.
   if (max === null) {
+    const band = bandFor(cfs, seasonal);
+    if (band !== null) {
+      return {
+        lead: `${name} is `,
+        emphasis: BAND_PHRASE[band],
+        tail: ' for the date.',
+        hasVerdict: true,
+      };
+    }
+    // 3. A number and nothing to compare it against: no threshold, and no
+    //    published record long enough to be worth anything. Report the fact
+    //    and stop. This is what every gauge outside Georgia said before the
+    //    percentiles arrived, and it is still right when they are missing.
     return { lead: `${name} is running `, emphasis: `${formatCfs(cfs)} cfs`, tail: '.', hasVerdict: false };
   }
 
   const ratio = cfs / max;
 
-  // 3. Above the threshold.
+  // 4. Above the threshold.
   if (ratio > 1) {
     return reading.trend === 'falling'
       ? { lead: `${name} is `, emphasis: 'dropping', tail: '.', hasVerdict: true }
       : { lead: `${name} is `, emphasis: 'blown out', tail: '.', hasVerdict: true };
   }
 
-  // 4. Within a tenth of it. Close enough that "fishable" would be overclaiming.
+  // 5. Within a tenth of it. Close enough that "fishable" would be overclaiming.
   if (ratio > 0.9) {
     return { lead: `${name} is `, emphasis: 'near the top', tail: '.', hasVerdict: true };
   }
 
-  // 5. Comfortably under, but climbing.
+  // 6. Comfortably under, but climbing.
   if (reading.trend === 'rising') {
     return { lead: `${name} is `, emphasis: 'on the rise', tail: '.', hasVerdict: true };
   }
 
-  // 6. Comfortably under.
+  // 7. Comfortably under.
   return { lead: `${name} is `, emphasis: 'fishable', tail: '.', hasVerdict: true };
 }
 
@@ -135,14 +194,39 @@ export function sentenceText(s: ConditionSentence): string {
  * the headline verdict-free. Kept in step with it by construction rather than
  * by two sets of thresholds that can drift.
  */
-export function flowStatus(reading: FlowReading): string | null {
+export function flowStatus(
+  reading: FlowReading,
+  seasonal: FlowPercentiles | null = null,
+): string | null {
   const cfs = usableFlow(reading.cfs);
+  if (cfs === null) return null;
   const max = usableThreshold(reading.wadeableMax);
-  if (cfs === null || max === null) return null;
+  if (max === null) {
+    // Same precedence as the headline, and for the same reason: one function
+    // decides the band so the pill cannot say something the sentence does
+    // not. 'High' means two different things across the two paths -- above
+    // the wadeable threshold, and above the 75th percentile -- which is
+    // tolerable because only one path can ever fire for a given gauge.
+    return BAND_PILL[bandFor(cfs, seasonal) ?? 'none'];
+  }
   const ratio = cfs / max;
   if (ratio > 1) return 'High';
   if (ratio > 0.9) return 'Near the top';
   return 'Wadeable';
+}
+
+/**
+ * The caption under the pill: the figure the verdict was measured against.
+ *
+ * "High for the date" is a claim, and a claim with its own yardstick beside
+ * it is one somebody can check. The years are there for the same reason -- a
+ * median over 95 years and one over 11 deserve different amounts of trust,
+ * and the card is the only place that can say which this is.
+ */
+export function seasonalCaption(seasonal: FlowPercentiles | null): string | null {
+  if (!seasonal) return null;
+  const median = seasonal.p50 >= 10 ? Math.round(seasonal.p50) : seasonal.p50;
+  return `${seasonal.label} median ${formatCfs(median)} cfs · ${seasonal.years} yr`;
 }
 
 /**

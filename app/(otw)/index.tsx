@@ -104,11 +104,17 @@ export default function OtwHome() {
   // state -- and it is deliberately NOT backfilled with another state's
   // river. See the note rendered in its place below.
   const { siteNo } = useGaugeSiteNo(stateCode);
-  const { conditions, isPending } = useGaugeConditions(siteNo);
+  const { conditions, seasonal, isPending } = useGaugeConditions(siteNo);
   const almanac = useOtwAlmanac(conditions?.gauge ?? null);
 
+  // `seasonal` is what gives forty-nine states a verdict. Only Buford Dam
+  // Tailwater has a wadeable threshold, so everywhere else the headline used
+  // to report a bare number -- "The Yellowstone is running 2,410 cfs." --
+  // which is true and nearly useless to somebody who does not already know
+  // what 2,410 means on that river. conditionSentence prefers the threshold
+  // where there is one, so Georgia's wording is untouched.
   const sentence = conditions
-    ? conditionSentence(conditions.gauge.waterName, conditions.reading)
+    ? conditionSentence(conditions.gauge.waterName, conditions.reading, seasonal)
     : null;
   const size = sentence ? otwHeadlineSize(sentenceText(sentence)) : 37;
 
@@ -189,6 +195,7 @@ export default function OtwHome() {
           <TodayOnTheWaterCard
             gaugeName={conditions.gauge.name}
             reading={conditions.reading}
+            seasonal={seasonal}
             waterTempF={conditions.waterTempF}
             sky={almanac.sky}
             // TODO (Phase 2+): USACE generation schedules are out of scope, so
