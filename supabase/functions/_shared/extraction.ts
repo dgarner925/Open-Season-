@@ -563,6 +563,21 @@ export type Grounding = {
   /** The row that matched, for a human checking the card. */
   rowText: string | null;
   /**
+   * Which of the proposed dates the MATCHED ROW itself carries.
+   *
+   * groundWindow anchors on the closing date, so the deadline is checked
+   * against the hunt's own row. The opening date was only ever checked against
+   * the page -- and a draw page lists dozens of hunts with dates every few
+   * days, so almost any wrong opening date is somewhere on it.
+   *
+   * The blind audit measured the cost: of eight corruption families applied to
+   * Florida's 39 live windows, seven were caught 39/39. "Opening date wrong,
+   * deadline right" escaped 19 times out of 39 -- the opening date shifted a
+   * week landed on some other hunt's date and grounded. It is the lesser of
+   * the two facts and it is still a wrong answer printed next to a right one.
+   */
+  rowDates?: { found: string[]; missing: string[] } | null;
+  /**
    * A DIFFERENT species that owns every row carrying this date, or null.
    *
    * The distinction this encodes: "no row naming our species carries this
@@ -706,27 +721,47 @@ export function groundWindow(
   if (!blocks || blocks.length === 0 || !closesAt) return g;
 
   // Only rows that carry the closing date can be this window's row.
+  const flatten = (x: string) =>
+    expandCompressedRanges(x).toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
   const renderings = dateRenderings(closesAt).map((r) =>
     r.toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' '));
   let best = 0;
   let bestText: string | null = null;
+  let bestFlat: string | null = null;
   for (let i = 0; i < blocks.length; i++) {
     const raw = blocks[i];
-    const flat = expandCompressedRanges(raw).toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' ');
+    const flat = flatten(raw);
     if (!renderings.some((r) => renderingIndex(flat, r) >= 0)) continue;
     // The row plus the heading it sits under: agency pages name the hunt once
     // and list its phases below, so the row by itself rarely says what it is.
     const context = `${headingFor(blocks, i)} ${raw}`;
     const m = nameMatchScore(context, name);
-    if (m > best) {
-      best = m;
-      bestText = context.trim().slice(0, 300);
+    if (m > best || bestText === null) {
+      if (m >= best) { bestText = context.trim().slice(0, 300); bestFlat = flatten(context); }
+      best = Math.max(best, m);
     }
   }
+
+  // Now ask the harder question of the row we settled on: does it carry the
+  // OTHER dates too, or only the deadline we anchored by?
+  let rowDates: Grounding['rowDates'] = null;
+  if (bestFlat !== null) {
+    const found: string[] = [];
+    const missing: string[] = [];
+    for (const iso of dates.filter((d): d is string => !!d)) {
+      const hit = dateRenderings(iso)
+        .map((r) => r.toLowerCase().replace(/[.,]/g, '').replace(/\s+/g, ' '))
+        .some((r) => renderingIndex(bestFlat!, r) >= 0);
+      (hit ? found : missing).push(iso);
+    }
+    rowDates = { found, missing };
+  }
+
   return {
     ...g,
     rowMatch: best,
     rowText: bestText,
+    rowDates,
     nameTokens: distinctiveNameTokens(name).length,
   };
 }
@@ -762,10 +797,20 @@ export function scoreWindowConfidence(
     c = Math.min(c, 0.3);
   } else if (
     g.basis === 'document' && g.rowMatch !== null &&
+    g.rowMatch >= ROW_NAME_THRESHOLD && g.nameTokens >= 2 &&
+    (g.rowDates?.missing.length ?? 0) > 0
+  ) {
+    // The deadline is on the row that names this hunt, but one of the other
+    // dates is not -- it was only found elsewhere on the page. Half-grounded,
+    // so a person decides. See Grounding.rowDates: this is 19 of the 39
+    // escapes the blind audit found, and the only family it found.
+    c = Math.min(c, 0.6);
+  } else if (
+    g.basis === 'document' && g.rowMatch !== null &&
     g.rowMatch >= ROW_NAME_THRESHOLD && g.nameTokens >= 2
   ) {
-    // The date is on the row that names this hunt. This is the only case that
-    // clears the gate on its own.
+    // Every date is on the row that names this hunt. This is the only case
+    // that clears the gate on its own.
     c = Math.max(c, 0.9);
   } else if (g.basis === 'document' && g.rowMatch !== null) {
     // The date is on the page but not on a row that looks like this hunt.
@@ -1152,6 +1197,65 @@ export function scoreSeasonConfidence(
   if (!row.evidence?.quote) c = Math.min(c, 0.6);
 
   return Math.max(0, Math.min(1, Math.round(c * 100) / 100));
+}
+
+/**
+ * Numbers a regulation summary states that its source page does not contain.
+ *
+ * From 2026-12-04 regulation summaries auto-approve. David asked for it and
+ * the reason is sound -- 70 were pending, every one with confidence NULL
+ * because summaries have never been scored, so not one could ever clear the
+ * gate and each would have waited for a tap forever. A queue nobody works is
+ * not review.
+ *
+ * But these are not vague prose. They are specific legal claims:
+ *
+ *     - Type 1 or Type 2 license is once-in-a-lifetime; Type A may be applied
+ *       for in any subsequent year.
+ *     - 90/10 resident/nonresident allocation.
+ *     - Hunters must be at least 14 years old before September 15.
+ *     - cow or calf (Type 4) requires a five-year wait before applying again.
+ *
+ * A hunter who reads an invented waiting period or allocation acts on it. So
+ * auto-approval is not unconditional: a summary stating a number the page does
+ * not contain goes to review instead, which is the cheap half of grounding and
+ * catches the expensive failure.
+ *
+ * SINGLE DIGITS ARE IGNORED on purpose. "Type 1", "one fall and one spring" --
+ * a lone digit appears on every page and proves nothing, so checking it would
+ * add false confidence without adding evidence. Two digits and up is where a
+ * fabricated figure actually lives: a wait, an allocation, an age, a fee, a
+ * quota. This is a filter for the dangerous case, not a proof of the summary.
+ *
+ * This is PAGE-level, not claim-level: it asks whether a figure appears on the
+ * source at all, never whether it appears in the sentence that would support
+ * it. So an invented "10-year wait" passes on a page that says "allocated
+ * 90/10". Making it claim-level would mean finding the row the summary came
+ * from, and a summary has no row -- it is distilled from a whole page. The
+ * cheap half still catches the failure that matters: a figure that is nowhere
+ * on the source. summary_numbers.test.ts pins the gap as a named case.
+ *
+ * Returns the unfound numbers, so the review card can say which.
+ */
+export function summaryNumbersMissing(body: string | null, text: string | null): string[] {
+  if (!body) return [];
+  // No page text (a PDF source) means nothing to check against. Say nothing
+  // rather than inventing a pass or a fail -- the caller decides what an
+  // uncheckable summary is worth.
+  if (!text) return [];
+
+  const hay = text.toLowerCase().replace(/,/g, '').replace(/\s+/g, ' ');
+  const seen = new Set<string>();
+  const missing: string[] = [];
+
+  for (const m of body.matchAll(/\d[\d,]*(?:\.\d+)?/g)) {
+    const raw = m[0].replace(/,/g, '');
+    if (raw.replace(/\./g, '').length < 2) continue;
+    if (seen.has(raw)) continue;
+    seen.add(raw);
+    if (renderingIndex(hay, raw) < 0) missing.push(raw);
+  }
+  return missing;
 }
 
 // ---------------------------------------------------------------------------

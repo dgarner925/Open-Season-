@@ -26,6 +26,7 @@ import {
   groundSeason,
   scoreSeasonConfidence,
   seasonGroundingName,
+  summaryNumbersMissing,
   validateSeason,
   groundFishingRule,
   groundSizeRule,
@@ -385,11 +386,54 @@ type Tally = {
    *  as created is a run that misreports its own work. */
   lost: number;
   lost_reasons: string[];
+  /**
+   * Proposals that scored under QUEUE_FLOOR and were never enqueued.
+   *
+   * COUNTED, not silently dropped, and this is the whole reason the floor is
+   * implemented here rather than as a `where` clause in the review screen.
+   * A low score is not always the page's fault: on 2026-12-03 thirteen
+   * correct, already-published seasons scored as ungrounded because
+   * dateRenderings could not read "Sept.", a zero-padded day, or an ampersand.
+   * The checker was broken, not the data, and the only reason that was
+   * findable is that those rows still existed to be re-measured.
+   *
+   * A floor that drops rows and says nothing would turn the next such bug into
+   * silence -- the run would report a clean night and fewer proposals, which
+   * is also exactly what a working night looks like. So every drop is counted
+   * by table, and a sample is named.
+   */
+  below_floor: number;
+  below_floor_by_table: Record<string, number>;
+  below_floor_examples: string[];
+  /** Regulation summaries applied without review, per policy. */
+  summaries_auto: number;
+  /** Summaries held back because they state a figure the page does not carry;
+   *  the one case auto-approval does not cover. */
+  summaries_held: number;
+  summaries_held_reasons: string[];
 };
 const emptyTally = (): Tally => ({
   created: 0, updated: 0, unchanged: 0, skipped: 0, stale: 0, stale_reasons: [],
   lost: 0, lost_reasons: [],
+  below_floor: 0, below_floor_by_table: {}, below_floor_examples: [],
+  summaries_auto: 0, summaries_held: 0, summaries_held_reasons: [],
 });
+
+/**
+ * Below this, a proposal is not put in front of anyone.
+ *
+ * David, 2026-12-04: "If it's below 75% sure, I don't even want it put into
+ * the Queue... I don't have time to review every single item." 329 rows were
+ * pending, 327 of them needing his eye, and a queue nobody works is not a
+ * safety mechanism -- it is a backlog that looks like one.
+ *
+ * Note what this floor does NOT change: the auto-approve gate stays at 0.85.
+ * Nothing between 0.75 and 0.85 publishes itself; that band is the review
+ * queue, and it is now the whole of it. Below 0.75 the page is simply re-read
+ * another night, and the gap stays visible to coverage-watch, which is the
+ * honest outcome -- no answer beats a wrong one.
+ */
+const QUEUE_FLOOR = 0.75;
 
 /**
  * Enqueue one proposal, and count it only if the database took the row.
@@ -407,6 +451,27 @@ async function propose(
   kind: 'created' | 'updated',
   row: Record<string, unknown>,
 ): Promise<void> {
+  // The floor, applied at the one place every proposal passes through.
+  //
+  // A null confidence is NOT floored. Nothing that reaches here with a null
+  // score is a judgement the model made badly -- it is a row type that has
+  // never been scored (regulation summaries were all null until today). Those
+  // are handled on their own terms by the caller; dropping them here would be
+  // a policy decision disguised as a threshold.
+  const conf = row.confidence;
+  if (typeof conf === 'number' && conf < QUEUE_FLOOR) {
+    const table = String(row.target_table ?? 'unknown');
+    tally.below_floor++;
+    tally.below_floor_by_table[table] = (tally.below_floor_by_table[table] ?? 0) + 1;
+    if (tally.below_floor_examples.length < 8) {
+      const p = (row.proposed_payload ?? {}) as Record<string, unknown>;
+      const label = String(p.name ?? p.label ?? p.species ?? '');
+      tally.below_floor_examples.push(
+        `${table} ${conf.toFixed(2)}${label ? ' ' + label.slice(0, 60) : ''}`,
+      );
+    }
+    return;
+  }
   const { error } = await admin.from('review_queue').insert(row);
   if (!error) {
     tally[kind]++;
@@ -420,6 +485,39 @@ async function propose(
     tally.lost_reasons.push(why);
   }
   console.error('[extract] review_queue refused a proposal:', why);
+}
+
+/**
+ * propose(), but handing back the new row's id.
+ *
+ * Summaries need it: they are inserted and then applied in the same breath,
+ * and the apply goes through the same RPC a tapped card would use rather than
+ * a second copy of the upsert. Everything propose() does -- the queue floor,
+ * the lost-row tally, the de-duplicated error log -- still applies, because
+ * this is the same function with the id kept instead of discarded.
+ */
+async function proposeReturningId(
+  tally: Tally,
+  kind: 'created' | 'updated',
+  row: Record<string, unknown>,
+): Promise<string | null> {
+  const conf = row.confidence;
+  if (typeof conf === 'number' && conf < QUEUE_FLOOR) {
+    await propose(tally, kind, row);
+    return null;
+  }
+  const { data, error } = await admin.from('review_queue').insert(row).select('id').single();
+  if (!error && data) {
+    tally[kind]++;
+    return data.id as string;
+  }
+  tally.lost++;
+  const why = `${row.target_table} ${row.change_type}: ${error?.message ?? 'no row returned'}`;
+  if (tally.lost_reasons.length < 10 && !tally.lost_reasons.includes(why)) {
+    tally.lost_reasons.push(why);
+  }
+  console.error('[extract] review_queue refused a proposal:', why);
+  return null;
 }
 
 /** The model writes "" where a document says nothing (the schema has no room
@@ -977,19 +1075,67 @@ async function processSource(
   }
 
   // --- regulation summaries (one per state+species) ---
+  //
+  // These apply themselves. David, 2026-12-04: "if its just a regulations
+  // summary, you can automatically approve it. I don't have time to review
+  // every single item." Seventy were pending, every one with confidence NULL
+  // because summaries have never been scored -- so not one could ever clear
+  // the 0.85 gate, and each would have waited for a tap forever.
+  //
+  // With ONE exception, because these are not vague prose. They are specific
+  // legal claims -- a five-year wait, a 90/10 allocation, a minimum age of 14
+  // -- and a hunter who reads an invented one acts on it. So a summary whose
+  // body states a number the source page does not contain is held for review
+  // instead. See summaryNumbersMissing: single digits are ignored, because a
+  // lone "1" is on every page and proves nothing.
   for (const row of regulation_summaries) {
     const species_id = speciesByKey[row.species];
     if (!species_id || !row.body) { t.skipped++; continue; }
     const { data: current } = await admin.from('regulation_summaries').select('*')
       .eq('state_id', source.state_id).eq('species_id', species_id).maybeSingle();
     const payload = { state_id: source.state_id, species_id, body: row.body, source_id: source.id };
+
+    const ungrounded = summaryNumbersMissing(row.body, text);
+    const common = {
+      source_id: source.id,
+      extraction_run_id: runId,
+      evidence: { quote: null, numbers_checked: text !== null, ungrounded_numbers: ungrounded },
+      validation_errors: ungrounded.length
+        ? [`states a figure the page does not contain: ${ungrounded.join(', ')}`]
+        : [],
+    };
+
+    let reviewId: string | null = null;
     if (!current) {
       if (await pendingExists('regulation_summaries', null, { state_id: source.state_id, species_id })) { t.skipped++; continue; }
-      await propose(t, 'created', { target_table: 'regulation_summaries', change_type: 'create', proposed_payload: payload, source_id: source.id, extraction_run_id: runId });
+      reviewId = await proposeReturningId(t, 'created', { target_table: 'regulation_summaries', change_type: 'create', proposed_payload: payload, ...common });
     } else if (current.body !== row.body) {
       if (await pendingExists('regulation_summaries', current.id, {})) { t.skipped++; continue; }
-      await propose(t, 'updated', { target_table: 'regulation_summaries', change_type: 'update', target_id: current.id, proposed_payload: payload, current_snapshot: current, source_id: source.id, extraction_run_id: runId });
-    } else { t.unchanged++; }
+      reviewId = await proposeReturningId(t, 'updated', { target_table: 'regulation_summaries', change_type: 'update', target_id: current.id, proposed_payload: payload, current_snapshot: current, ...common });
+    } else { t.unchanged++; continue; }
+
+    if (!reviewId) continue;
+    if (ungrounded.length) {
+      t.summaries_held++;
+      if (t.summaries_held_reasons.length < 8) {
+        t.summaries_held_reasons.push(`${row.species}: ${ungrounded.join(', ')}`);
+      }
+      continue;
+    }
+    // Scoped to summaries by the function itself -- it refuses every other
+    // target_table, so this cannot become blanket auto-approval by accident.
+    const { error: applyErr } = await admin.rpc('auto_apply_regulation_summary', { p_review_id: reviewId });
+    if (applyErr) {
+      // Left pending with the reason on the card, which is what a failed tap
+      // does. Not counted as applied: a run that miscounts its own work is
+      // how a broken apply path looks like a quiet one.
+      t.summaries_held++;
+      if (t.summaries_held_reasons.length < 8) {
+        t.summaries_held_reasons.push(`${row.species}: auto-apply failed: ${applyErr.message}`);
+      }
+      continue;
+    }
+    t.summaries_auto++;
   }
 
   if (hash) {
