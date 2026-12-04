@@ -27,13 +27,45 @@ third-party mirrors that go stale behind an unchanged address.
 **That last paragraph is false for PDFs.** See "What a PDF URL does not tell
 you" below — it is the most expensive thing this survey got wrong.
 
-## Category 1 — bot protection (7 states)
+## Category 1 — bot protection (7 states; Vermont routed around, 6 left)
 
 **AZ, KS, KY, ME, MI, NE, VT** answer **403** to an automated fetch.
 
 The extractor would be refused exactly as the survey was. The fix is not to
 disguise the request. Either these states get a different public route, or they
-wait. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
+wait.
+
+**Vermont got one, without touching the 403.** eRegulations is the publisher
+several agencies use themselves — it is where Wyoming's and Washington's
+current pamphlets were found — and it does not block automation. Eight Vermont
+rule pages were fetched with a plain client and registered. They are current
+on the only test that counts: the pages **title themselves** *"Vermont General
+Fishing Regulations 2027"* and *"Vermont Index of Lakes & Ponds 2027"*, with
+content stamps of 3 and 4 December 2026, and all eight probe with `2027` in
+their head text. Vermont's rules run on the calendar year, so a 2027 edition
+published in December 2026 is exactly what should be there.
+
+The same sweep **rejected five states that looked plausible**, and the reasons
+matter more than the win:
+
+| State | eRegulations says | Why rejected |
+|---|---|---|
+| AZ | April 8, 2025 | Bag limits page: *"Open Statewide Jan. 1, 2025, through Dec. 31"* — a year stale |
+| CA | May 20, 2025 | Freshwater regs turn over 1 March, so this is 2025-26; current is 2026-27 |
+| WI | April 2025 | Year runs 1 Apr–31 Mar, so this is 2025-26, expired 31 March 2026 |
+| KY | Oct 20, 2026 index | Content mentions 2021 and 2022; size/creel page is February 2023 |
+| NE | Oct 20, 2026 on one page | Every other page is June 2025 and the rules are calendar-year |
+
+Wisconsin is the instructive one: its pages **do** mention 2026 — because
+*"2025-2026"* contains it. **A year appearing on a page is not the page's
+edition.** That is the same mistake as reading a bare-year regex over a PDF's
+front matter, which this document already records getting wrong once.
+
+An earlier version of this sweep sent a spoofed browser User-Agent to every
+candidate, including the seven that answer 403. That is circumventing bot
+protection — the one thing the paragraph above says not to do — and it was
+refused before it ran. The sweep that produced these results used a plain
+client and did not probe the 403 states at all. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
 mirror is a full edition stale, so it has no usable route at all today.
 
 ## Category 2 — PDF-only regulations (13 states; 12 now registered)
