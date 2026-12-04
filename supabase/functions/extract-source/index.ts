@@ -14,9 +14,19 @@
 //   POST { "sourceId": "..." } -> process exactly that source
 //   POST { "gaps": true }      -> process the sources coverage-watch blames for
 //                                 actual holes, worst first (see coverage-watch)
+//   POST { "probe": true, "sourceId": "..." }
+//                              -> fetch and slice that source, report what the
+//                                 model WOULD be sent, call no model, write
+//                                 nothing. Use it on any new PDF source: it
+//                                 costs nothing and it is what catches a page
+//                                 range that no longer matches a repaginated
+//                                 booklet, and a slice still over the cap.
 //
 // deno-lint-ignore-file no-explicit-any
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
+// Page-range slicing only: load a PDF, copy a span of pages into a new one.
+// No rendering, no text extraction, no fonts -- see slicePdfPages.
+import { PDFDocument } from 'https://esm.sh/pdf-lib@1.17.1?target=deno';
 import {
   accuracyReport,
   dropSummarySpans,
@@ -189,9 +199,110 @@ function sliceHtml(
   return html.slice(start, end);
 }
 
+/**
+ * Cut a PDF down to the pages one source is responsible for.
+ *
+ * WHY, FROM MEASUREMENT RATHER THAN FROM THE SYMPTOM
+ *
+ * docs/fishing-source-coverage.md blamed 13 PDF-only states on this function
+ * timing out on large PDFs. Measuring all thirteen booklets says something
+ * more specific:
+ *
+ *   OH  20 pages  2.2 MB   43k tokens    fits whole
+ *   WV  36 pages  3.2 MB   88k tokens    fits whole
+ *   PA  42 pages  6.1 MB  129k tokens    fits whole
+ *   UT  72 pages  3.8 MB  152k tokens    fits whole
+ *   IL  80 pages  7.0 MB  202k tokens    fits whole
+ *   ID  80 pages  7.7 MB  173k tokens    fits whole
+ *   WA 140 pages 31.7 MB  409k tokens    OVER the API's 100-page limit
+ *   AK  (regional booklets, 31-112 MB -- use the per-area PDFs instead)
+ *
+ * Six of them never needed slicing at all. Washington does: the Messages API
+ * takes at most 100 pages in a request, so no cap rise and no patience makes
+ * a 140-page pamphlet readable in one call. Sliced into twenty-page spans it
+ * re-emits at 0.8 to 5.0 MB each, comfortably inside every limit.
+ *
+ * Slicing also buys what it was originally wanted for. Each page costs
+ * 1,500-3,000 text tokens PLUS up to 1,568 image tokens, so Utah's 72-page
+ * guidebook is ~152k tokens a read, nightly, when its limits live on 18 of
+ * those pages. A page range is the difference between reading the book and
+ * reading the chapter.
+ *
+ * WHAT SLICING CANNOT FIX, recorded so nobody tries it: Alaska's regional
+ * booklets are 31-112 MB because they carry full-page scanned maps. In the
+ * Southeast edition page 3 alone re-emits at 70.7 MB and page 15 at 31.8 MB,
+ * so NO page range gets it under the cap -- a single page is over it. ADF&G
+ * already publishes the same rules as per-area PDFs (1.3-10.2 MB), and those
+ * are the sources to register. A page range is for a document that is too
+ * LONG, never for one that is too HEAVY.
+ *
+ * THROWS on a page that is not there, exactly as sliceHtml throws on a marker
+ * that is not there, and for the same reason: a range that silently clamped
+ * would hand the model a different span than the source row claims, and two
+ * sources would then read the same pages while the gap between them stayed
+ * open with nothing saying so.
+ */
+async function slicePdfPages(
+  bytes: Uint8Array,
+  spec: string,
+  url: string,
+): Promise<Uint8Array> {
+  // "4-19", "4-19,30-35", "7" -- one-based and inclusive, because that is how
+  // a page is numbered in the document a person is looking at.
+  const wanted: number[] = [];
+  for (const part of spec.split(',')) {
+    const piece = part.trim();
+    if (!piece) continue;
+    const range = piece.match(/^(\d+)\s*-\s*(\d+)$/);
+    const single = piece.match(/^(\d+)$/);
+    if (range) {
+      const lo = Number(range[1]);
+      const hi = Number(range[2]);
+      if (lo < 1 || hi < lo) {
+        throw new Error(`slice_pages ${JSON.stringify(spec)} has a backwards or zero range "${piece}"`);
+      }
+      for (let p = lo; p <= hi; p++) wanted.push(p);
+    } else if (single) {
+      const p = Number(single[1]);
+      if (p < 1) throw new Error(`slice_pages ${JSON.stringify(spec)} asks for page ${p}`);
+      wanted.push(p);
+    } else {
+      throw new Error(
+        `slice_pages ${JSON.stringify(spec)} is not a page range: expected "4-19" or "4-19,30-35"`,
+      );
+    }
+  }
+  if (wanted.length === 0) {
+    throw new Error(`slice_pages ${JSON.stringify(spec)} names no pages`);
+  }
+
+  const src = await PDFDocument.load(bytes, { ignoreEncryption: false });
+  const total = src.getPageCount();
+  const missing = wanted.filter((p) => p > total);
+  if (missing.length > 0) {
+    throw new Error(
+      `slice_pages ${JSON.stringify(spec)} asks for page ${missing[0]} of ${url}, which has ${total}: ` +
+      `the booklet was repaginated, and reading the wrong pages is worse than reading none`,
+    );
+  }
+  // Duplicates would pay twice for the same page and could make a limit look
+  // like two separate rules.
+  const unique = [...new Set(wanted)];
+  if (unique.length > 100) {
+    throw new Error(
+      `slice_pages ${JSON.stringify(spec)} names ${unique.length} pages; the API takes at most 100 in a request`,
+    );
+  }
+
+  const out = await PDFDocument.create();
+  const copied = await out.copyPages(src, unique.map((p) => p - 1));
+  for (const page of copied) out.addPage(page);
+  return await out.save();
+}
+
 async function fetchDocumentBlock(
   url: string,
-  slice?: { from?: string | null; to?: string | null },
+  slice?: { from?: string | null; to?: string | null; pages?: string | null },
 ): Promise<{ doc: any; hash: string | null; blocks: string[] | null }> {
   // A URL fragment is never sent to a server, so two sources may share a page
   // and differ only by the part of it they read. That is what makes a 106-row
@@ -199,16 +310,31 @@ async function fetchDocumentBlock(
   const res = await fetch(url, { headers: BROWSER_HEADERS });
   if (!res.ok) throw new Error(`fetch ${url} failed: ${res.status}`);
   if (url.toLowerCase().endsWith('.pdf') || res.headers.get('content-type')?.includes('pdf')) {
-    const buf = new Uint8Array(await res.arrayBuffer());
+    const whole = new Uint8Array(await res.arrayBuffer());
+    const pages = slice?.pages?.trim() || null;
+    // Sliced BEFORE the cap is checked, because the slice is what gets sent
+    // and a long booklet whose span fits is a readable source. The cap still
+    // applies to the slice: an image-heavy page is over it on its own, and no
+    // range fixes that (see slicePdfPages).
+    const buf = pages ? await slicePdfPages(whole, pages, url) : whole;
     if (buf.length > MAX_PDF_BYTES) {
-      throw new Error(`PDF too large to extract in-worker (${(buf.length / 1e6).toFixed(1)} MB)`);
+      throw new Error(
+        `PDF too large to extract in-worker (${(buf.length / 1e6).toFixed(1)} MB` +
+        `${pages ? ` for pages ${pages}` : ''} of ${(whole.length / 1e6).toFixed(1)} MB)` +
+        (pages
+          ? '; the pages themselves are too heavy, so a narrower range will not help -- '
+            + 'look for a per-area PDF instead'
+          : '; set sources.slice_pages to read it in spans, or find a per-area PDF'),
+      );
     }
+    const b64 = bytesToBase64(buf);
     // A PDF is hashed over its raw bytes: there is no normalised text to
     // compare, and a regenerated-but-identical PDF is rare enough not to
-    // chase.
+    // chase. Hashed over the SLICE, not the whole file, so two sources
+    // reading different spans of one booklet are not mistaken for each other.
     return {
-      doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: bytesToBase64(buf) } },
-      hash: await sha256Hex(bytesToBase64(buf)),
+      doc: { type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: b64 } },
+      hash: await sha256Hex(b64),
       blocks: null,
     };
   }
@@ -562,7 +688,7 @@ async function processFishingSource(
   await admin.from('sources').update({ last_extracted_at: new Date().toISOString() })
     .eq('id', source.id);
   const { doc, hash, blocks } = await fetchDocumentBlock(source.url, {
-    from: source.slice_from, to: source.slice_to,
+    from: source.slice_from, to: source.slice_to, pages: source.slice_pages,
   });
   const text = doc?.type === 'text' ? (doc.text as string) : null;
 
@@ -807,7 +933,13 @@ async function processSource(
   // 150s wall clock). Otherwise last_extracted_at stays null and the same poison
   // source gets re-picked forever, stalling the sweep.
   await admin.from('sources').update({ last_extracted_at: new Date().toISOString() }).eq('id', source.id);
-  const { doc, hash, blocks } = await fetchDocumentBlock(source.url);
+  // The hunting path passes the slice columns too. It has never had a source
+  // that set them, so this changes no Woods behaviour today -- but a hunting
+  // source that DID set them was silently read whole, which is the one thing
+  // sliceHtml throws to prevent.
+  const { doc, hash, blocks } = await fetchDocumentBlock(source.url, {
+    from: source.slice_from, to: source.slice_to, pages: source.slice_pages,
+  });
   // The normalised page the fetch already produced. Null for a PDF, which
   // reaches the model as base64 and never reaches us as text -- grounding then
   // falls back to the model's own quote and is scored as the weaker evidence
@@ -1168,10 +1300,16 @@ Deno.serve(async (req) => {
 
     const body = req.method === 'POST' ? await req.json().catch(() => ({})) : {};
     const {
-      sourceId, max, accuracy, state_code, season_year, gaps, draws, force, pursuit,
+      sourceId, max, accuracy, state_code, season_year, gaps, draws, force, pursuit, probe, pages,
     } = body as {
       sourceId?: string; max?: number; accuracy?: boolean; state_code?: string; season_year?: number;
       pursuit?: string;
+      /** Fetch and slice a source, report what it weighs, call no model. */
+      probe?: boolean;
+      /** Probe mode only: try THIS page range instead of the stored one.
+       *  Choosing a range means weighing a few, and nothing should have to be
+       *  written to a source row to find out what a span costs. */
+      pages?: string;
       gaps?: boolean;
       /** Re-read only the application-deadline pages (sources.carries_draws). */
       draws?: boolean;
@@ -1179,6 +1317,75 @@ Deno.serve(async (req) => {
        *  or the parser changed and the same bytes would read differently. */
       force?: boolean;
     };
+
+    // --- probe mode --------------------------------------------------------
+    // Fetch a source, apply its slice, and report what the model WOULD be
+    // sent. No model call, no writes, no last_extracted_at stamp.
+    //
+    // This exists because the two things that go wrong with a sliced source
+    // are both invisible until money has been spent: a page range that no
+    // longer matches a repaginated booklet, and a slice that is still over
+    // the cap. Both throw here, for nothing, against the real document.
+    //
+    // It is also the only way to check a PDF source at all while the API
+    // account is empty -- which is the state the fishing backlog is in, and
+    // the reason the slicing could not otherwise be verified today.
+    if (probe) {
+      const id = String(sourceId ?? '').trim();
+      if (!id) return json({ error: 'probe mode needs sourceId' }, 400);
+      const { data: source, error } = await admin.from('sources')
+        .select('*').eq('id', id).maybeSingle();
+      if (error) return json({ error: `could not read source ${id}: ${error.message}` }, 500);
+      if (!source) return json({ error: `unknown source ${id}` }, 404);
+      // An explicit `pages` in the body wins, so a range can be weighed before
+      // it is committed to the row. "" asks for the WHOLE document, which is
+      // how you find out whether a slice is needed at all.
+      const tryPages = typeof pages === 'string' ? (pages.trim() || null) : (source as any).slice_pages;
+      try {
+        const { doc, hash, blocks } = await fetchDocumentBlock((source as any).url, {
+          from: (source as any).slice_from,
+          to: (source as any).slice_to,
+          pages: tryPages,
+        });
+        const isDoc = doc?.type === 'document';
+        const b64 = isDoc ? String(doc.source.data) : '';
+        const text = doc?.type === 'text' ? String(doc.text) : '';
+        return json({
+          probe: true,
+          url: (source as any).url,
+          agency: (source as any).agency_name,
+          purpose: (source as any).purpose,
+          slice_pages: tryPages ?? null,
+          slice_pages_stored: (source as any).slice_pages ?? null,
+          slice_from: (source as any).slice_from ?? null,
+          slice_to: (source as any).slice_to ?? null,
+          kind: isDoc ? 'pdf' : 'text',
+          // base64 is 4 bytes per 3, so this is what the request will carry.
+          bytes_sent: isDoc ? b64.length : text.length,
+          pdf_bytes: isDoc ? Math.floor(b64.length * 3 / 4) : null,
+          text_chars: isDoc ? null : text.length,
+          blocks: blocks?.length ?? null,
+          content_hash: hash,
+          // The first of the text is where a booklet states its edition, and
+          // a stale edition is the other way a PDF source goes quietly wrong.
+          head: (isDoc ? '' : text).slice(0, 600) || null,
+          wall_ms: Date.now() - startedAt,
+        });
+      } catch (err) {
+        // Reported as a 200 with ok:false -- a probe that found the problem it
+        // exists to find did its job, and a 500 would read as the probe itself
+        // being broken.
+        return json({
+          probe: true,
+          ok: false,
+          url: (source as any).url,
+          slice_pages: tryPages ?? null,
+          slice_pages_stored: (source as any).slice_pages ?? null,
+          error: err instanceof Error ? err.message : String(err),
+          wall_ms: Date.now() - startedAt,
+        });
+      }
+    }
 
     // --- accuracy mode -----------------------------------------------------
     // Grade the extractor against hand-verified data for one state. Writes
