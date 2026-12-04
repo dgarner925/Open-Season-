@@ -30,7 +30,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { Stack, useLocalSearchParams, useRouter } from 'expo-router';
 import { Ionicons } from '@expo/vector-icons';
 import { WavyRule } from '@/components/otw/WavyRule';
-import { useActiveStates } from '@/features/reference/queries';
+import { useOtwStateCode } from '@/features/otw/useOtwStateCode';
 import {
   limitPhrase,
   restrictionPhrase,
@@ -51,8 +51,6 @@ import {
 } from '@/features/otw/waterDetail';
 import { waterSubtitle } from '@/features/otw/watersList';
 import type { ApplicableRule } from '@/features/otw/resolve';
-import { useAuth } from '@/providers/AuthProvider';
-import { useBrowseStateCode } from '@/lib/browseState';
 import type { WaterRow } from '@/lib/database.types';
 import { otwLang, OTW_DISCLAIMER } from '@/theme/otwTokens';
 
@@ -231,12 +229,7 @@ function SpeciesCard({
 export default function OtwWaterDetail() {
   const { slug } = useLocalSearchParams<{ slug: string }>();
   const router = useRouter();
-  const { profile } = useAuth();
-  const { code: browseCode } = useBrowseStateCode();
-  const { data: states = [] } = useActiveStates();
-  const stateCode =
-    states.find((st) => st.id === profile?.resident_state_id)?.code ?? browseCode ?? null;
-  const stateName = states.find((st) => st.code === stateCode)?.name ?? stateCode ?? '';
+  const { code: stateCode, name: stateName } = useOtwStateCode();
 
   const { data: waters = [], isPending: watersPending } = useWaters(stateCode);
   const { data: ruleData, isPending: rulesPending } = useFishingRules(stateCode);

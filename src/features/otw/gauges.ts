@@ -2,6 +2,15 @@
  * The gauges On the Water can read, and what counts as wadeable on each.
  *
  * ---------------------------------------------------------------------------
+ * THIS FILE IS GEORGIA. THE OTHER FORTY-NINE STATES ARE IN gaugesNational.ts
+ *
+ * The eight below were checked by hand and are the only gauges in the app
+ * with an editorial threshold or a water mapping. gaugesNational.ts is
+ * generated from the USGS services and claims neither. GAUGES, at the bottom,
+ * joins them with these first -- so a site number in both keeps the curated
+ * entry and the one threshold anybody reasoned about survives a regeneration.
+ *
+ * ---------------------------------------------------------------------------
  * TWO KINDS OF NUMBER LIVE IN THIS FILE, AND THEY ARE NOT EQUALLY TRUE
  *
  * `siteNo`, `name`, `lat`, `lng`, `reportsWaterTemp`
@@ -79,10 +88,22 @@
  * deliberately did not create.
  */
 
+import { NATIONAL_GAUGES } from './gaugesNational';
+
 /** A USGS instantaneous-values gauge the picker can offer. */
 export type Gauge = {
   /** USGS site number. Verified against the site service. */
   siteNo: string;
+  /**
+   * The two-letter state the gauge is in, matching `states.code`.
+   *
+   * This is what makes the Today card belong to the person reading it. Before
+   * it existed every phone opened on Buford Dam Tailwater, so the header chip
+   * said "Montana" and the headline underneath said "The Hooch is fishable."
+   * -- two statements on one screen, one of them about a river nine hundred
+   * miles away.
+   */
+  stateCode: string;
   /** Short label for the card's top-right corner. */
   name: string;
   /** The water as the headline says it -- carries its own article. */
@@ -100,12 +121,20 @@ export type Gauge = {
 };
 
 /**
- * Ordered as the picker shows them: the tailwater most people mean first,
- * then down the Chattahoochee, then the Lanier tributaries.
+ * Georgia's eight, hand-checked, ordered as the picker shows them: the
+ * tailwater most people mean first, then down the Chattahoochee, then the
+ * Lanier tributaries.
+ *
+ * These are the only gauges in the app with an editorial `wadeableMax` or a
+ * `servesWaters` mapping, and the only ones a person sat and reasoned about.
+ * NATIONAL_GAUGES is generated and claims neither. Keeping them in separate
+ * arrays is what stops the generator from one day overwriting the one
+ * threshold anybody has actually thought about.
  */
-export const GAUGES: Gauge[] = [
+export const GEORGIA_GAUGES: Gauge[] = [
   {
     siteNo: '02334430',
+    stateCode: 'GA',
     name: 'Buford Dam Tailwater',
     waterName: 'The Hooch',
     lat: 34.156667,
@@ -124,6 +153,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02335000',
+    stateCode: 'GA',
     name: 'Hooch near Norcross',
     waterName: 'The Hooch',
     lat: 33.9972222,
@@ -142,6 +172,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02335815',
+    stateCode: 'GA',
     name: 'Below Morgan Falls',
     waterName: 'The Hooch',
     lat: 33.96775,
@@ -153,6 +184,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02336000',
+    stateCode: 'GA',
     name: 'Hooch at Atlanta',
     waterName: 'The Hooch',
     lat: 33.85916667,
@@ -164,6 +196,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02330450',
+    stateCode: 'GA',
     name: 'Hooch at Helen',
     waterName: 'The upper Hooch',
     lat: 34.7009722,
@@ -175,6 +208,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02333500',
+    stateCode: 'GA',
     name: 'Chestatee near Dahlonega',
     waterName: 'The Chestatee',
     lat: 34.52827778,
@@ -186,6 +220,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '02331600',
+    stateCode: 'GA',
     name: 'Hooch near Cornelia',
     waterName: 'The upper Hooch',
     lat: 34.5407222,
@@ -197,6 +232,7 @@ export const GAUGES: Gauge[] = [
   },
   {
     siteNo: '03558000',
+    stateCode: 'GA',
     name: 'Toccoa near Dial',
     waterName: 'The Toccoa',
     lat: 34.79,
@@ -209,17 +245,77 @@ export const GAUGES: Gauge[] = [
   },
 ];
 
-/** The gauge shown before anyone picks one. */
-export const DEFAULT_SITE_NO = '02334430';
+/**
+ * Every gauge the picker can offer: Georgia's hand-checked eight first, then
+ * the generated national set with the duplicates removed.
+ *
+ * Georgia wins on a collision, always. A site number that appears in both
+ * arrays keeps the curated entry, because that is the one carrying a
+ * threshold, a `servesWaters` mapping and a note somebody wrote -- and the
+ * generator would replace all three with nulls and an agency station name.
+ */
+export const GAUGES: Gauge[] = (() => {
+  const curated = new Set(GEORGIA_GAUGES.map((g) => g.siteNo));
+  return [...GEORGIA_GAUGES, ...NATIONAL_GAUGES.filter((g) => !curated.has(g.siteNo))];
+})();
 
 export function gaugeFor(siteNo: string | null | undefined): Gauge | null {
   if (!siteNo) return null;
   return GAUGES.find((g) => g.siteNo === siteNo) ?? null;
 }
 
-/** The default, which is guaranteed to be in GAUGES. */
-export function defaultGauge(): Gauge {
-  const g = gaugeFor(DEFAULT_SITE_NO);
-  if (!g) throw new Error(`DEFAULT_SITE_NO ${DEFAULT_SITE_NO} is not in GAUGES`);
-  return g;
+/** Every gauge in one state, in catalogue order. Empty is a real answer. */
+export function gaugesForState(stateCode: string | null | undefined): Gauge[] {
+  if (!stateCode) return [];
+  const code = stateCode.toUpperCase();
+  return GAUGES.filter((g) => g.stateCode === code);
+}
+
+/**
+ * The gauge a phone opens on when nobody has chosen one, given the state the
+ * rest of the screen is already about.
+ *
+ * NULL IS A REAL ANSWER, and it is why this returns a site number rather than
+ * a Gauge. A state with no gauge in the catalogue gets no card -- not the
+ * Chattahoochee, not the nearest river in a neighbouring state, not a
+ * plausible substitute. The old behaviour, one hardcoded Georgia default for
+ * all fifty states, is exactly the failure this feature's own gauge file
+ * warns about in its header: a number from the wrong river presented as this
+ * river's flow.
+ *
+ * There is no fallback parameter on purpose. A caller that wants to show
+ * SOMETHING has to decide that for itself and say so on screen.
+ */
+export function defaultSiteNoForState(stateCode: string | null | undefined): string | null {
+  const inState = gaugesForState(stateCode);
+  if (inState.length === 0) return null;
+  // The one with a threshold if the state has one, because only that gauge
+  // can produce a verdict rather than a bare flow. Georgia is the only state
+  // where this changes the answer today; it is written generally so that the
+  // first threshold set in any other state takes effect without a code change.
+  return (inState.find((g) => g.wadeableMax !== null) ?? inState[0]).siteNo;
+}
+
+/**
+ * The gauge to read, given what this phone has chosen and where it is looking.
+ *
+ * Pure, and here rather than in the store, because the store imports
+ * AsyncStorage and so cannot be reached by the test runner at all (see
+ * supabase/vitest.config.ts -- nothing under test may touch React Native).
+ * The rule is the part worth testing; the listener set and the try/catch
+ * around a write are not.
+ *
+ * `choices` maps a state code to a site number: "when I am looking at this
+ * state, show me this gauge". An unrecognised site number -- a build that
+ * dropped a gauge -- falls through to the state's default rather than pinning
+ * the phone to a gauge nothing can resolve.
+ */
+export function effectiveSiteNo(
+  choices: Record<string, string>,
+  stateCode: string | null | undefined,
+): string | null {
+  const state = (stateCode ?? '').toUpperCase();
+  const picked = state ? choices[state] : undefined;
+  if (picked && gaugeFor(picked)) return picked;
+  return defaultSiteNoForState(state);
 }

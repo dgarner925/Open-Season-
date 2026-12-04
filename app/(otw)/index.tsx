@@ -24,7 +24,7 @@
  * someone and believed.
  */
 import { useRouter } from 'expo-router';
-import { ScrollView, StyleSheet, Text, View } from 'react-native';
+import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { Monogram } from '@/components/system';
 import { ModeToggle } from '@/components/ModeToggle';
@@ -34,9 +34,8 @@ import { TodayOnTheWaterCard } from '@/components/otw/TodayOnTheWaterCard';
 import { WavyRule } from '@/components/otw/WavyRule';
 import { MODE_LABEL } from '@/content/brand';
 import { useAuth } from '@/providers/AuthProvider';
-import { useBrowseStateCode } from '@/lib/browseState';
-import { useActiveStates } from '@/features/reference/queries';
 import { useFishingRules } from '@/features/otw/queries';
+import { useOtwStateCode } from '@/features/otw/useOtwStateCode';
 import { ruleInForce, ruleSubtitle, speciesPhrase, windowPhrase } from '@/features/otw/format';
 import { useOtwLicence } from '@/features/otw/useOtwLicence';
 import { sublineFor } from '@/features/otw/conditions';
@@ -69,15 +68,10 @@ export default function OtwHome() {
 
   // The same order the hunting Home uses: the state you said you live in,
   // else the one you are browsing. The header used to say "Georgia" whatever
-  // you had picked, which was a lie for everyone else.
-  const { code: browseCode } = useBrowseStateCode();
-  const { data: states = [] } = useActiveStates();
-  const stateCode =
-    states.find((st) => st.id === profile?.resident_state_id)?.code ?? browseCode ?? null;
-  const stateName = states.find((st) => st.code === stateCode)?.name ?? stateCode ?? '';
-  // The row, not just the code: states.license_url is the angler's own
-  // renewal page, and the banner used to hardcode Georgia's for all 50.
-  const stateRow = states.find((st) => st.code === stateCode) ?? null;
+  // you had picked, which was a lie for everyone else. One hook rather than
+  // the four copies of that expression this mode used to carry -- see
+  // useOtwStateCode for why that mattered.
+  const { code: stateCode, name: stateName, row: stateRow } = useOtwStateCode();
 
   const { data: ruleData, isPending: rulesPending } = useFishingRules(stateCode);
 
@@ -102,7 +96,14 @@ export default function OtwHome() {
   // banner is simply absent rather than showing a number nobody gave us.
   const licence = useOtwLicence(stateRow);
 
-  const { siteNo } = useGaugeSiteNo();
+  // The gauge now follows the state in the chip above. Before this it was one
+  // hardcoded default for the whole country, so a reader in Montana got
+  // "Montana" in the header and "The Hooch is fishable." underneath it.
+  //
+  // A null siteNo is a real outcome -- no gauge in the catalogue for that
+  // state -- and it is deliberately NOT backfilled with another state's
+  // river. See the note rendered in its place below.
+  const { siteNo } = useGaugeSiteNo(stateCode);
   const { conditions, isPending } = useGaugeConditions(siteNo);
   const almanac = useOtwAlmanac(conditions?.gauge ?? null);
 
@@ -170,6 +171,16 @@ export default function OtwHome() {
             </Text>
           ) : null}
           {conditions ? <Text style={styles.subline}>{sublineFor(conditions)}</Text> : null}
+          {/*
+            No gauge for this state. The one thing this must not do is show a
+            river somewhere else: the whole point of the state-aware default
+            is that a flow from the wrong watershed is worse than no flow.
+          */}
+          {!siteNo ? (
+            <Text style={styles.headlineQuiet} accessibilityRole="header">
+              No river gauge{stateName ? ` in ${stateName}` : ''} yet.
+            </Text>
+          ) : null}
         </View>
 
         <OtwLicenseBanner daysLeft={licence.daysLeft} renewUrl={licence.renewUrl} />
@@ -193,6 +204,20 @@ export default function OtwHome() {
             pending={isPending}
             onPickGauge={() => router.push('/otw-gauge')}
           />
+        ) : !siteNo ? (
+          <Pressable
+            onPress={() => router.push('/otw-gauge')}
+            accessibilityRole="button"
+            accessibilityLabel="Choose a river gauge"
+            style={({ pressed }) => [styles.noGauge, pressed && { opacity: 0.7 }]}
+          >
+            <Text style={styles.noGaugeBody}>
+              Flow and water temperature come from U.S. Geological Survey gauges, and none is
+              set{stateName ? ` for ${stateName}` : ''} yet. You can read any gauge in the country
+              from here.
+            </Text>
+            <Text style={styles.noGaugeAction}>Choose a gauge →</Text>
+          </Pressable>
         ) : null}
 
         <WavyRule tone="brass" style={styles.rule} />
@@ -320,6 +345,29 @@ const styles = StyleSheet.create({
   headline: { fontFamily: type.otwDisplay, color: color.ink, marginTop: space.x12 },
   headlineAccent: { fontFamily: type.otwDisplayItalic, color: color.river },
   subline: { fontFamily: type.ui, fontSize: 14.5, lineHeight: 21, color: color.muted, marginTop: 6 },
+
+  /*
+    The headline when there is no gauge to read. Same face and same slot as
+    the real one, one step down in size and in `muted` rather than `ink`:
+    it is a true sentence about the state of our data, so it belongs in the
+    hero, but it is not news about a river and should not shout like it.
+  */
+  headlineQuiet: {
+    fontFamily: type.otwDisplay,
+    fontSize: 29,
+    lineHeight: 33,
+    color: color.muted,
+    marginTop: space.x12,
+  },
+  noGauge: {
+    marginTop: space.x16,
+    padding: space.x16,
+    borderRadius: 14,
+    backgroundColor: color.tile,
+    gap: space.x8,
+  },
+  noGaugeBody: { fontFamily: type.ui, fontSize: 14.5, lineHeight: 21, color: color.muted },
+  noGaugeAction: { fontFamily: type.uiSemiBold, fontSize: 14.5, color: color.river },
 
   rule: { marginTop: space.section, marginBottom: space.x8 },
 

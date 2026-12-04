@@ -56,3 +56,10 @@ scratch/
 
 # Local measurement harness: ground truth, results, bundles. Never the key.
 scratch-eval/
+
+# Python bytecode from scripts/
+__pycache__/
+
+# USGS responses cached by scripts/make_national_gauges.py. Re-fetchable, and
+# ~20 MB of agency JSON that proves nothing the generated file does not say.
+scripts/.usgs-cache/

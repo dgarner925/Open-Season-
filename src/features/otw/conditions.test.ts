@@ -15,10 +15,17 @@ import {
   skyLabel,
   sublineFor,
 } from './conditions';
-import { GAUGES, defaultGauge, gaugeFor } from './gauges';
+import {
+  GAUGES,
+  GEORGIA_GAUGES,
+  defaultSiteNoForState,
+  effectiveSiteNo,
+  gaugesForState,
+  gaugeFor,
+} from './gauges';
 import type { GaugeSeries } from './usgs';
 
-const BUFORD = defaultGauge();
+const BUFORD = gaugeFor('02334430')!;
 /** A real gauge from the config with no threshold set -- seven of eight. */
 const NO_THRESHOLD = gaugeFor('02336000')!;
 
@@ -31,8 +38,53 @@ const series = (discharge: number[], tempC: number[] = []): GaugeSeries => ({
 });
 
 describe('the gauge config itself', () => {
-  it('has a resolvable default', () => {
-    expect(BUFORD.siteNo).toBe('02334430');
+  it('resolves the Georgia default to the one gauge with a threshold', () => {
+    // Not an arbitrary pick: Buford Dam Tailwater is the only gauge in the
+    // catalogue with a wadeableMax, so it is the only one whose headline can
+    // say "fishable" rather than a bare flow. defaultSiteNoForState prefers a
+    // gauge with a threshold for exactly that reason.
+    expect(defaultSiteNoForState('GA')).toBe('02334430');
+    expect(BUFORD.wadeableMax).toBe(1000);
+  });
+
+  it('has no national default, because a river in the wrong state is worse than none', () => {
+    // THE BUG THIS REPLACED. Every phone in the country used to open on
+    // Buford Dam Tailwater, so the header chip read "Montana" and the
+    // headline under it read "The Hooch is fishable."
+    expect(defaultSiteNoForState(null)).toBeNull();
+    expect(defaultSiteNoForState('')).toBeNull();
+    expect(defaultSiteNoForState('ZZ')).toBeNull();
+  });
+
+  it('gives every state in the catalogue a default that resolves', () => {
+    const states = new Set(GAUGES.map((g) => g.stateCode));
+    expect(states.size).toBeGreaterThan(1);
+    for (const code of states) {
+      const siteNo = defaultSiteNoForState(code);
+      expect(siteNo, code).not.toBeNull();
+      expect(gaugeFor(siteNo)!.stateCode, code).toBe(code);
+    }
+  });
+
+  it('is case-insensitive about the state code, which arrives from two sources', () => {
+    // profiles.resident_state_id resolves through states.code (upper case) and
+    // browseState stores what it was handed. A lower-case code must not read
+    // as "no gauge in that state".
+    expect(defaultSiteNoForState('ga')).toBe(defaultSiteNoForState('GA'));
+    expect(gaugesForState('ga').length).toBe(gaugesForState('GA').length);
+  });
+
+  it('keeps the curated Georgia entries when the generated set repeats a site', () => {
+    // The generator claims no threshold and no servesWaters. If it ever emits
+    // one of Georgia's eight, the curated row has to win or the only
+    // hand-reasoned threshold in the app is replaced by null.
+    for (const curated of GEORGIA_GAUGES) {
+      expect(gaugeFor(curated.siteNo)).toBe(curated);
+    }
+  });
+
+  it('gives every gauge a state code matching states.code', () => {
+    for (const g of GAUGES) expect(g.stateCode).toMatch(/^[A-Z]{2}$/);
   });
 
   it('carries no duplicate site numbers', () => {
@@ -223,5 +275,51 @@ describe('clockNoSuffix', () => {
     expect(clockNoSuffix('7:13 AM')).toBe('7:13');
     expect(clockNoSuffix('5:31 PM')).toBe('5:31');
     expect(clockNoSuffix('—')).toBe('—');
+  });
+});
+
+/**
+ * The rule the device store runs, extracted so it can be tested at all --
+ * otwGauge.ts imports AsyncStorage, and nothing the test runner can reach is
+ * allowed to touch React Native (supabase/vitest.config.ts).
+ */
+describe('effectiveSiteNo', () => {
+  it('honours a choice made for that state', () => {
+    expect(effectiveSiteNo({ GA: '02336000' }, 'GA')).toBe('02336000');
+  });
+
+  it('falls back to the state default when nothing was chosen there', () => {
+    expect(effectiveSiteNo({}, 'GA')).toBe('02334430');
+  });
+
+  it('keeps one state\'s choice out of another state\'s answer', () => {
+    // The v1 store had ONE slot for the whole app, so crossing a state line
+    // meant re-picking. A Georgia pick must not become Montana's gauge.
+    const choices = { GA: '02336000' };
+    expect(effectiveSiteNo(choices, 'MT')).not.toBe('02336000');
+    expect(effectiveSiteNo(choices, 'MT')).toBe(defaultSiteNoForState('MT'));
+  });
+
+  it('lets somebody deliberately read another state\'s river', () => {
+    // Picking a Georgia tailwater while the chip says Tennessee means "when
+    // I am looking at Tennessee, show me this". The picker allows it, so the
+    // rule has to honour it rather than quietly discarding it.
+    expect(effectiveSiteNo({ TN: '02334430' }, 'TN')).toBe('02334430');
+  });
+
+  it('discards a site number no build can resolve', () => {
+    // A build that drops a gauge would otherwise pin a phone to a site
+    // number nothing can look up, and the card would be empty forever with
+    // no way back.
+    expect(effectiveSiteNo({ GA: '99999999' }, 'GA')).toBe('02334430');
+  });
+
+  it('returns null rather than another state\'s river when there is no state', () => {
+    expect(effectiveSiteNo({}, null)).toBeNull();
+    expect(effectiveSiteNo({ GA: '02334430' }, null)).toBeNull();
+  });
+
+  it('is case-insensitive about the state it is handed', () => {
+    expect(effectiveSiteNo({ GA: '02336000' }, 'ga')).toBe('02336000');
   });
 });
