@@ -1,11 +1,15 @@
 # Fishing sources: where the remaining 24 states are stuck
 
-Surveyed 2026-12-03. 26 states have registered fishing sources (6 launched,
-20 awaiting extraction). The other 24 are not stuck for want of searching —
-each is blocked by one of three specific things.
+Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
+**34 states now have registered fishing sources** (6 launched, the rest
+awaiting extraction, which is blocked on an empty Anthropic API account). The
+remaining 16 are not stuck for want of searching — each is blocked by one of
+four specific things.
 
-**Category 2 was re-measured on 2026-12-04 and the diagnosis below it was
-wrong.** The correction is in its own section; the rest of this survey stands.
+**The category 2 diagnosis below was wrong, and is corrected in place.** It
+said thirteen PDF-only states were blocked by `extract-source` timing out on
+large PDFs. Measured, most were blocked by having no source row; eight of them
+are registered and probed as of 2026-12-04. The rest of this survey stands.
 
 ## The survey method, and why the obvious test fails
 
@@ -32,7 +36,7 @@ disguise the request. Either these states get a different public route, or they
 wait. Kentucky is the sharpest case: `fw.ky.gov` 403s *and* its eRegulations
 mirror is a full edition stale, so it has no usable route at all today.
 
-## Category 2 — PDF-only regulations (~13 states)
+## Category 2 — PDF-only regulations (13 states; 8 now registered)
 
 **AK, AR, CO, ID, IL, MT, NM, OH, PA, UT, WA, WV, WY** publish their rules as a
 PDF booklet behind a navigation page.
@@ -93,19 +97,30 @@ carrying no limits at all.
 ### What a PDF URL does not tell you
 
 An undated agency URL is **not** a currency test, whatever the method section
-above says about `.gov` pages being current by construction. Measured:
+above says about `.gov` pages being current by construction. Ohio has **two**
+undated URLs on the same host:
 
-- Ohio's `Ohio Fishing Regulations ENGLISH.pdf` serves the **2020-2021**
-  booklet — "Pub Date: 01/20", six editions stale — while
-  `OhioFishingRegs_English.pdf` on the same host is the current 2026-27.
-- Utah's `fishing_guidebook.pdf` served **2025-2026**.
-- Pennsylvania's `summarybook.pdf` served **2025-26**.
+| URL | Edition |
+|---|---|
+| `Ohio Fishing Regulations ENGLISH.pdf` | **2020-2021**, "Pub Date: 01/20" |
+| `OhioFishingRegs_English.pdf` | 2026-27, "Pub Date: 02/26" |
 
-Three of the six. A PDF carries no eRegulations "Last Updated" line, so the
-only test is reading the edition out of the document itself. Registering any of
-those without looking would publish last season's dates at full confidence,
-and the grounding check would pass them, because the dates really are on the
-page.
+Six editions apart, indistinguishable from the outside, and the stale one is
+what a search engine offers first. A PDF carries no eRegulations "Last Updated"
+line, so reading the cover is the only test. Registering the wrong one would
+publish 2020's dates at full confidence, and the grounding check could not
+catch it, because 2020's dates really are on 2020's page.
+
+**A correction.** A first pass here pulled editions with a bare-year regex over
+the front matter and reported Utah and Pennsylvania as stale too. They are not.
+That regex was matching phone numbers and street addresses — it read
+Pennsylvania as "2000". Both undated URLs serve the current 2026 book, and
+undated is the *right* choice for them: Utah keeps dated archives
+(`2025_fishing_guidebook.pdf`) beside a rolling `fishing_guidebook.pdf`, so the
+undated one follows the season. Ohio's trap was not that the URL was undated;
+it was that the old one was abandoned rather than updated. One of eight was
+stale, not three of six — and the only reason that got corrected is that the
+edition was read from the document's own words the second time.
 
 `extract-source` now has a **probe mode** for exactly this:
 
@@ -119,12 +134,55 @@ model or writing anything. `pages` is optional and overrides the stored span,
 so a range can be weighed before it is committed; `""` asks for the whole
 document, which is how you find out whether a slice is needed at all.
 
-### What is left here
+### Registered, probed, and waiting on the API account
 
-Verified-current URLs and source rows for AR, CO, ID, IL, MT, NM, OH, PA, UT,
-WA, WV, WY, plus the rest of Alaska's per-area PDFs. Each one wants a probe
-before it is trusted — that is the step that catches a stale edition and a
-slice still over the cap, and it is free.
+Nine PDF sources across eight states went in on 2026-12-04 (migrations
+`20261234000000` and `20261235000000`). Every edition was read from the
+document's own words, and every one was probed against its live file — bytes
+are what the request will actually carry:
+
+| State | Pages | Slice | PDF sent | Edition, as the document states it |
+|---|---|---|---|---|
+| OH | 20 | — | 2.15 MB | Effective March 1, 2026 to February 28, 2027 |
+| WV | 36 | — | 3.22 MB | West Virginia Fishing Regulations Summary 2026 |
+| UT | 72 | — | 3.82 MB | 2026 Utah Fishing Guidebook |
+| PA | 42 | — | 6.10 MB | Fishing Summary 2026 Pennsylvania |
+| IL | 80 | — | 6.99 MB | Effective: April 1, 2026 through March 31, 2027 |
+| ID | 80 | — | 7.72 MB | 2nd Edition 2026, Idaho Fishing 2025–2027 |
+| WY | 36 | — | 7.98 MB | Chapter 46 for 2026, effective January 1, 2026 |
+| MT | 96 | `4-40` | 7.43 MB | 2026 Fishing Montana |
+| MT | " | `41-83` | 2.84 MB | " |
+| AK | 18 | `2-18` | 7.53 MB | Effective until the 2027 summary is issued |
+
+Montana is the only one of the seven that needed the slicing: 15.8 MB whole.
+Its two rows carry a `#pages-...` fragment because `sources.url` is UNIQUE —
+a fragment is never sent to a server, the same device the North Carolina HTML
+halves use.
+
+Two to watch: **WY at 7.98 MB and ID at 7.72 MB are close to the 9 MB cap**, so
+a bigger next edition will need `slice_pages`. And Utah's
+`fishing_guidebook_2027.pdf` is already published, so the undated URL should
+become the 2027 book on January 1 — worth a probe then.
+
+Read whole rather than sliced to the pages that look like limits, even where
+that is cheaper, because a slice that misses a rule produces silence, and
+silence here is indistinguishable from "this state has no such rule". Cost
+work needs the unchanged-page skip that `processFishingSource` does not have
+yet; until then each of these is a full read every night.
+
+### Still blocked, and why
+
+| State | Blocker |
+|---|---|
+| NM | Download is permission-gated: the WordPress download manager answers "You don't have permission to download this file" |
+| CO | The brochure path now returns a 463-byte HTML shell; the link is rendered client-side |
+| WA | Pamphlet link rendered client-side; publication number unknown (02514 is the 2022-23 edition, 140 pages) |
+| AR | Guidebooks page is client-side rendered; only oembed links in the HTML |
+
+These are not PDF problems. Three are category 3 (JavaScript navigation) and
+New Mexico is a new category of its own — a download that refuses an
+unauthenticated client. Moving them is a browser-navigation job, not a
+slicing one.
 
 ## Category 3 — rules behind JavaScript navigation (4 states)
 
