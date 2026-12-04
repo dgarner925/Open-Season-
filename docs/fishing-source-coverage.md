@@ -1,15 +1,34 @@
-# Fishing sources: where the remaining 24 states are stuck
+# Fishing sources: five states left, and all five are bot-blocked
 
-Surveyed 2026-12-03, category 2 re-measured and largely unblocked 2026-12-04.
-**41 states now have registered fishing sources, 123 sources between them** (6 launched, the rest
-awaiting extraction, which is blocked on an empty Anthropic API account). The
-remaining 12 are not stuck for want of searching — each is blocked by one of
-four specific things.
+Surveyed 2026-12-03, re-measured and largely unblocked 2026-12-04.
+**45 states now have registered fishing sources, 131 sources between them**
+(6 launched, the rest awaiting extraction, which is blocked on an empty
+Anthropic API account). **Five remain: KS, KY, ME, MI, NE.**
 
-**The category 2 diagnosis below was wrong, and is corrected in place.** It
-said thirteen PDF-only states were blocked by `extract-source` timing out on
-large PDFs. Measured, most were blocked by having no source row; nine of them
-are registered and probed as of 2026-12-04. The rest of this survey stands.
+**MOST OF THIS SURVEY'S DIAGNOSES WERE WRONG, AND THEY WERE WRONG THE SAME
+WAY.** It recorded twelve states as blocked by four structural causes. Nine of
+the twelve are now registered, and in six cases the cause was simply that
+**the URL this survey tested no longer exists**:
+
+| State | recorded as | actually |
+|---|---|---|
+| NM | download permission-gated | one URL form is gated; the direct form is in the site's own menu — found on a 404 page |
+| CT | rules behind JavaScript | recorded URL 404s; the live Freshwater Fishing Guide is plain server-rendered HTML |
+| SD | rules behind JavaScript | recorded URL redirects to the GFP home page; the handbook PDF is linked in plain HTML on `/pages/regulations` |
+| WI | rules behind JavaScript | 32 Widen links in plain HTML, one id per document serving `application/pdf` directly |
+| CA | rules behind JavaScript | no document is linked anywhere — but the map app's own `app.js` names one |
+| AZ | bot protection (403) | true of `azgfd.com`, irrelevant: the booklet is on AZGFD's S3 bucket, which answers anyone |
+| KY, MI, NE | bot protection (403) | recorded URLs **also** 404; the live ones are genuinely 403 |
+
+**The cheap lesson, stated plainly: check that the page still exists before
+diagnosing why it will not give you its content.** A survey that records "the
+rules are behind JavaScript" for a page that 404s has measured nothing, and
+the conclusion outlives the URL that produced it.
+
+The category 2 diagnosis was wrong in a different way — it said thirteen
+PDF-only states were blocked by `extract-source` timing out on large PDFs, and
+most were blocked by having no source row. All thirteen are now registered and
+probed.
 
 ## The survey method, and why the obvious test fails
 
@@ -27,13 +46,46 @@ third-party mirrors that go stale behind an unchanged address.
 **That last paragraph is false for PDFs.** See "What a PDF URL does not tell
 you" below — it is the most expensive thing this survey got wrong.
 
-## Category 1 — bot protection (7 states; Vermont routed around, 6 left)
+## Category 1 — bot protection (5 states left; AZ and VT routed around)
 
-**AZ, KS, KY, ME, MI, NE, VT** answer **403** to an automated fetch.
+**KS, KY, ME, MI, NE** answer **403** to an automated fetch. AZ and VT were in
+this list and both got a different public route.
 
-The extractor would be refused exactly as the survey was. The fix is not to
-disguise the request. Either these states get a different public route, or they
-wait.
+The extractor would be refused exactly as the survey was. **The fix is not to
+disguise the request.** Either these states get a different public route, or
+they wait.
+
+Checked again 2026-12-04, with the live URLs rather than the dead ones, and
+each block names itself:
+
+| State | what answers | live URL found |
+|---|---|---|
+| KS | 403 to a **real browser**, not just a plain client | `ksoutdoors.gov` (the domain moved from `ksoutdoors.com`) |
+| KY | Azure Front Door, *"The request is blocked"* | `fw.ky.gov/Fish/Pages/Species-Sizes-and-Limits.aspx`, `/FishBoatGuide/Pages/default.aspx` |
+| ME | CloudFront, *"Request blocked"*, whole domain | **`maine.gov/ifw/docs/25-MDIFW-23-FISHING-LAWBOOK-2026.pdf`** — the 2026 lawbook, confirmed by browser |
+| MI | Akamai, *"Access Denied"* | `michigan.gov/dnr/things-to-do/fishing/fishing-regulations` |
+| NE | Cloudflare interstitial, *"Please enable cookies"* | `outdoornebraska.gov/guides-maps/fishing-guides-reports/` |
+
+**Kansas is the one worth separating out.** It 403s the in-app browser too — a
+real browser engine, real headers, real cookies. That makes it network-level
+rather than User-Agent-level, which is a materially better diagnosis than "bot
+protection" and rules out the whole family of header-based workarounds as a
+matter of fact rather than of policy.
+
+**Maine's URL is found and deliberately not registered.** The 2026 lawbook is
+at a known address and the browser reads it; `maine.gov` returns CloudFront's
+403 to a plain client across the whole domain. Registering it would mean
+relying on the `BROWSER_HEADERS` already in `extract-source` to get past a
+block that was just observed, which is the open question flagged for David
+rather than one to settle quietly. **It is one line of SQL away the moment that
+question is answered**, and the same is true of KY, MI and NE.
+
+**Maine also carries the inverse of the Wisconsin label trap.** On its Laws &
+Rules page the link *labelled* "Laws & Rules (PDF)" goes to
+`boat-ed.com/assets/pdf/handbook/me_handbook_entire.pdf` — the **boating**
+handbook. The fishing lawbook is an **image link with no anchor text at all**.
+Wisconsin's labels were offset from their hrefs; Maine's correct link has no
+label. Filter link candidates by URL, never by what they are called.
 
 **Vermont got one, without touching the 403.** eRegulations is the publisher
 several agencies use themselves — it is where Wyoming's and Washington's
@@ -337,9 +389,9 @@ was mixed the span stayed in; it was pruned only where the evidence was
 one-sided. If a Washington freshwater rule ever turns up missing, that span is
 the first place to look.
 
-### What it costs to keep 123 sources read
+### What it costs to keep 131 sources read
 
-123 fishing sources are registered across 41 states. (Both figures are a
+131 fishing sources are registered across 45 states. (Both figures are a
 query, not a tally. Every earlier count in this file was arithmetic carried
 forward from the previous section and had drifted eight sources low -- the
 kind of number that is easier to add up than to ask for, and wrong either
@@ -349,7 +401,7 @@ confused here, and an earlier draft of this section confused them:
 **The backlog is about a day, not two months.** `refresh-fishing-catchup` runs
 **every 20 minutes**, and each run reads the stalest sources until the
 150-second wall clock is close — roughly two. That is ~144 reads a day, so one
-full pass over 123 sources takes a little over a day once the Anthropic
+full pass over 131 sources takes a little over a day once the Anthropic
 account has credit. The "two sources a night" figure is the *nightly* cron's
 rate; quoting it for the whole pipeline understated throughput by a factor of
 about seventy.
@@ -441,12 +493,32 @@ words you expect its rules to use.**
 
 #### Measure a span with the probe, not locally
 
-Planning a span with pymupdf locally **understates** what the worker emits,
-because pdf-lib does not garbage-collect or recompress the way `garbage=4`
-does. Colorado's pages 2-23 measured 4,007,731 bytes locally and probed at
-5,810,124 — 45% more. Arkansas's two spans were within 2%, so this is not a
-constant to add. A span measured locally at 80% of the cap is not safe; the
-probe is the only figure that counts.
+Planning a span with pymupdf locally gets the wrong answer, **and not
+reliably in one direction**, which is the part this file previously got wrong.
+
+| span | local | emitted | |
+|---|---|---|---|
+| CO 2-23 | 4,007,731 | 5,810,124 | **45% larger** |
+| AR (both) | — | — | within 2% |
+| CA 14-46 | 4,580,435 | 2,138,814 | **53% smaller** |
+
+pdf-lib does not garbage-collect or recompress the way `garbage=4` does, which
+is why Colorado came out bigger. California came out smaller for the opposite
+reason: a per-page sum duplicates every shared font and image, and pdf-lib
+writes them once, so the more a document shares across pages the more the
+local sum overstates.
+
+So there is **no correction factor**, and this file used to imply one by
+quoting 45%. California was packed into four spans on the strength of that
+number and consolidated to two after three probes — which halved the cost of a
+pass, because each span re-fetches the whole 17.9 MB document. Probe the span
+you intend to register; nothing else counts.
+
+Worth knowing what the headroom is for: all 98 California rule pages fit a
+single span at 8,896,971 bytes, **98.9% of the cap**. That was measured and
+rejected. CDFW updates the booklet in place — the current one is stamped
+"UPDATED JULY 10, 2026" — so one added table breaks a span with 1.1% to
+spare.
 
 ### New Mexico, which was not blocked at all
 
@@ -517,12 +589,20 @@ AK Juneau `2,4` at 0.7%.
 This is the first time every PDF-backed source in the project has been shown
 to actually run.
 
-## Category 3 — rules behind JavaScript navigation (3 states)
+## Category 3 — rules behind JavaScript navigation (0 states left)
 
-**CA, CT, SD** serve a navigation page whose rules sit deeper than a plain
-fetch reaches. California is the most tractable: it has per-species pages
-(`/Fishing/Inland/Black-Bass`) that are real URLs but rendered client-side, so
-the fetched HTML carries no limits.
+**This category is empty, and it was never really a category.** CA, CT, SD
+and WI were all in it. Three had recorded URLs that no longer exist, and
+the fourth — California — genuinely links no document anywhere on
+wildlife.ca.gov; its booklet address lives in one line of the map app's
+`app.js`, which a plain client fetches without trouble. **Not one of the
+four needed JavaScript executed to extract from.**
+
+What a browser *was* needed for is reading the pages to find out — which
+is ordinary reading, not circumvention — and it turned four separate
+mysteries into an afternoon. The plain-client sweep could not do it,
+because a plain client cannot tell "this page renders its rules in
+JavaScript" apart from "this page is a 404 that renders a menu".
 
 **Wisconsin was in this category and should not have been.** Its rules page
 does render client-side — and it serves **32 Widen document links in plain
